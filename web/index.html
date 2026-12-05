@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InterCompute · Campus GPU Lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top"><div class="shell bar"><a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute</a><span class="lab">Campus GPU Lab · <strong id="renter-name">—</strong></span></div></header>
+  <main class="shell">
+    <div class="heading">
+      <div><h1>GPU services</h1><p>Train models and render animations on the campus GPU pool.</p></div>
+      <div class="balance"><strong id="balance">—</strong><span>test credits available</span></div>
+    </div>
+    <section class="metrics-bar" aria-label="Runtime and security metrics">
+      <div class="metric-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong></div>
+      <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong></div>
+      <div class="metric-card"><span>RATS attested workers</span><strong id="metric-attested">—</strong></div>
+      <div class="metric-card"><span>Credit ledger</span><strong id="metric-ledger">—</strong></div>
+    </section>
+    <p id="connection" role="status" aria-live="polite" hidden></p>
+    <div class="layout">
+      <section class="panel" aria-label="Submit a GPU job">
+        <div class="services" role="group" aria-label="GPU service">
+          <button type="button" id="select-training" aria-pressed="true" aria-controls="new-job">ML experiment</button>
+          <button type="button" id="select-blender" aria-pressed="false" aria-controls="new-render">Blender render</button>
+        </div>
+        <form id="new-job" aria-labelledby="new-title">
+          <h2 id="new-title">Run an ML experiment</h2>
+          <div class="specs"><div><span>Dataset</span><strong>MNIST</strong></div><div><span>Model</span><strong>Digit classifier</strong></div></div>
+          <fieldset>
+            <legend>Learning rates</legend>
+            <div class="rates">
+              <label><input type="checkbox" value="0.0001" checked>0.0001</label>
+              <label><input type="checkbox" value="0.0003" checked>0.0003</label>
+              <label><input type="checkbox" value="0.001" checked>0.001</label>
+              <label><input type="checkbox" value="0.003" checked>0.003</label>
+              <label><input type="checkbox" value="0.01" checked>0.01</label>
+              <label><input type="checkbox" value="0.03" checked>0.03</label>
+            </div>
+          </fieldset>
+          <label class="epochs" for="epochs">Epochs per trial
+            <select id="epochs"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
+          </label>
+          <div class="submit-row"><span id="quote"></span><button id="submit" type="submit">Queue experiment</button></div>
+          <p id="form-message" role="status" aria-live="polite" hidden></p>
+        </form>
+        <form id="new-render" aria-labelledby="render-title" hidden>
+          <h2 id="render-title">Render a Blender animation</h2>
+          <div class="specs"><div><span>Bundled scene</span><strong>GPU turntable</strong></div><div><span>Output</span><strong>640 × 360 PNG frames</strong></div></div>
+          <fieldset>
+            <legend>Frame range</legend>
+            <p class="worker-details" id="frame-help">Choose up to 24 consecutive frames from the 60-frame turntable.</p>
+            <div class="frame-range">
+              <label for="first-frame">First frame<input id="first-frame" type="number" min="1" max="60" value="1" required aria-describedby="frame-help"></label>
+              <label for="last-frame">Last frame<input id="last-frame" type="number" min="1" max="60" value="12" required aria-describedby="frame-help"></label>
+            </div>
+          </fieldset>
+          <div class="submit-row"><span id="render-quote"></span><button id="render-submit" type="submit">Queue render</button></div>
+          <p id="render-message" role="status" aria-live="polite" hidden></p>
+        </form>
+      </section>
+      <section class="panel" aria-labelledby="pool-title">
+        <h2 id="pool-title">GPU pool <span id="online"></span></h2>
+        <div id="workers"><p class="empty">No workers connected yet.</p></div>
+        <div class="credit-summary"><span id="reserved">—</span><span id="spent">—</span></div>
+      </section>
+    </div>
+    <section class="history" aria-labelledby="history-title">
+      <h2 id="history-title">Job history</h2>
+      <div id="jobs"><p class="empty">Queued jobs and results will appear here.</p></div>
+    </section>
+    <section class="history" aria-labelledby="security-title">
+      <h2 id="security-title">Security &amp; RATS attestation log</h2>
+      <div class="panel" id="security-events" aria-live="polite"><p class="empty">No security events recorded yet.</p></div>
+    </section>
+  </main>
+</body>
+</html>

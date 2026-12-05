@@ -1,0 +1,302 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const form = byId("new-job");
+const renderForm = byId("new-render");
+const selectedRates = () => Array.from(form.querySelectorAll("input:checked"), (input) => Number(input.value));
+const firstFrame = byId("first-frame");
+const lastFrame = byId("last-frame");
+let available = null;
+let submitting = false;
+let previousJobs = "";
+let previousWorkers = "";
+let previousSecurity = "";
+
+async function api(path, options) {
+  const response = await fetch(new URL(path, window.location.origin), options);
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    let message = body.error || `Request failed (HTTP ${response.status})`;
+    if (response.status === 401) {
+      message = `Authentication required (401): ${body.error || "Sign in with a configured renter account."}`;
+    } else if (response.status === 429) {
+      message = `Rate limited (429): ${body.error || "Too many requests; please wait before retrying."}`;
+    }
+    const error = new Error(message);
+    error.status = response.status;
+    throw error;
+  }
+  return response.json();
+}
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function updateQuote() {
+  const count = selectedRates().length;
+  byId("quote").textContent = `${count} ${count === 1 ? "trial" : "trials"} · up to ${count} test credits`;
+  byId("submit").disabled = submitting || !count || available === null || count > available;
+  const frames = lastFrame.valueAsNumber - firstFrame.valueAsNumber + 1;
+  const valid = firstFrame.validity.valid && lastFrame.validity.valid && frames >= 1 && frames <= 24;
+  byId("render-quote").textContent = valid
+    ? `${frames} ${frames === 1 ? "frame" : "frames"} · up to ${frames} test credits`
+    : "Choose an ascending range of up to 24 frames.";
+  byId("render-submit").disabled = submitting || !valid || available === null || frames > available;
+}
+
+function renderWorkers(workers) {
+  const list = byId("workers");
+  list.replaceChildren();
+  byId("online").textContent = `${workers.filter((worker) => worker.online).length} online`;
+  if (!workers.length) list.append(element("p", "No workers connected yet.", "empty"));
+  for (const worker of workers) {
+    const attested = Boolean(worker.attested);
+    const row = element("div", "", "worker");
+    const device = element("div", "");
+    const title = element("div", "");
+    title.append(element("strong", worker.id));
+    title.append(element("span", attested ? "RATS attested" : "Unverified", attested ? "badge good" : "badge warn"));
+    device.append(title);
+    device.append(element("div", `${worker.gpu} · ${worker.mode}`, "worker-details"));
+    const uplink = worker.uplink_mbps != null && Number.isFinite(Number(worker.uplink_mbps))
+      ? `${Number(worker.uplink_mbps).toFixed(1)} Mbps up`
+      : "— Mbps up";
+    const churn = worker.churnRate != null && Number.isFinite(Number(worker.churnRate))
+      ? `${(Number(worker.churnRate) * 100).toFixed(0)}% churn`
+      : "0% churn";
+    const netStats = `${uplink} · ${churn}`;
+    const services = Array.isArray(worker.services) ? worker.services : [];
+    const serviceNames = services.map((service) => service === "blender" ? "Blender" : "ML training").join(" · ");
+    device.append(element("div", serviceNames ? `${serviceNames} · ${netStats}` : netStats, "worker-details"));
+    const status = !worker.online ? "Offline" : worker.busy ? "Training" : worker.available ? "Idle" : "Paused";
+    const details = element("div", "");
+    details.append(element("div", status, worker.online && worker.available ? "status good" : "status"));
+    details.append(element("div", `${worker.earned ?? 0} earned on your jobs`, "worker-details"));
+    row.append(device, details);
+    list.append(row);
+  }
+}
+
+function renderJob(job) {
+  const rendering = job.kind === "blender";
+  const card = element("article", "", "panel");
+  const head = element("div", "", "job-head");
+  const title = element("div", "");
+  title.append(element("h3", `${rendering ? "GPU turntable" : "MNIST sweep"} · ${job.id.slice(0, 7)}`));
+  title.append(element("p", new Date(job.created * 1000).toLocaleString(), "job-meta"));
+  const completed = job.trials.filter((trial) => trial.status === "complete").length;
+  head.append(title, element("span", `${completed}/${job.trials.length} complete`, "job-meta"));
+  card.append(head);
+  const recovered = job.trials.filter((trial) => trial.recovery_seconds !== null);
+  if (recovered.length) {
+    const last = recovered.at(-1);
+    card.append(element("p", `${recovered.length} reassigned after lease expiry · Latest queue wait ${last.recovery_seconds.toFixed(1)} s`, "worker-details"));
+  }
+  if (job.trials.some((trial) => ["queued", "running"].includes(trial.status))) {
+    const stop = element("button", "Cancel remaining tasks");
+    stop.type = "button";
+    stop.addEventListener("click", async () => {
+      if (!window.confirm("Cancel the unfinished tasks and release their reserved credits?")) return;
+      stop.disabled = true;
+      try {
+        await api(`/api/cancel/${job.id}`, {
+          method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+        });
+        await refresh();
+      } catch (error) {
+        stop.disabled = false;
+        const status = element("p", error.message, "warn");
+        status.setAttribute("role", "status");
+        stop.after(status);
+      }
+    });
+    card.append(stop);
+  }
+  if (rendering && completed) {
+    const preview = element("div", "", "render-preview");
+    const frames = job.trials.filter((trial) => trial.status === "complete");
+    for (const trial of frames.slice(0, 4)) {
+      const frame = element("a", "");
+      frame.href = `/api/frames/${trial.id}`;
+      const image = element("img", "");
+      image.src = frame.href;
+      image.alt = `Preview of frame ${trial.frame}`;
+      image.loading = "lazy";
+      frame.append(image, element("span", `Frame ${trial.frame}`));
+      preview.append(frame);
+    }
+    card.append(preview);
+  }
+  const wrapper = element("div", "", "table-wrap");
+  const table = element("table", "");
+  const header = table.createTHead().insertRow();
+  const columns = ["Status", "Provider · GPU", "Attempts"];
+  const labels = rendering
+    ? ["Frame", ...columns, "Runtime"]
+    : ["Learning rate", ...columns, "Accuracy", "Runtime"];
+  for (const label of labels) {
+    const cell = element("th", label);
+    cell.scope = "col";
+    header.append(cell);
+  }
+  const sorted = rendering ? job.trials
+    : [...job.trials].sort((left, right) => (right.accuracy ?? -1) - (left.accuracy ?? -1));
+  const body = table.createTBody();
+  for (const [index, trial] of sorted.entries()) {
+    const row = body.insertRow();
+    const ranked = trial.accuracy !== null;
+    let state = trial.status === "queued" && trial.attempts > 0 ? "Queued for retry" : trial.status;
+    if (!rendering && trial.checkpoint_epoch > 0 && trial.status !== "complete") {
+      state += ` · ep ${trial.checkpoint_epoch}/${trial.epochs}`;
+    } else if (!rendering && trial.resumed_from_epoch > 0 && trial.status === "complete") {
+      state += ` (resumed ep ${trial.resumed_from_epoch})`;
+    }
+    const values = [rendering ? trial.frame : trial.rate, state,
+      trial.worker ? `${trial.worker} · ${trial.gpu}` : "—", trial.attempts];
+    if (!rendering) values.push(ranked ? `${(trial.accuracy * 100).toFixed(2)}%${index === 0 ? " · best" : ""}` : "—");
+    values.push(trial.seconds === null ? "—" : `${trial.seconds.toFixed(1)} s`);
+    for (const [column, value] of values.entries()) {
+      const cell = row.insertCell();
+      cell.textContent = value;
+      if (column === 1 && trial.error) cell.title = trial.error;
+      if (index === 0 && ranked && column === 4) cell.className = "good";
+    }
+  }
+  wrapper.append(table);
+  card.append(wrapper);
+  if (rendering && completed) {
+    const download = element("a", "Download rendered frames (.zip)", "download");
+    download.href = `/api/renders/${job.id}`;
+    card.append(download);
+  }
+  return card;
+}
+
+function renderSecurityEvents(events) {
+  const container = byId("security-events");
+  container.replaceChildren();
+  if (!events || !events.length) {
+    container.append(element("p", "No security events recorded yet.", "empty"));
+    return;
+  }
+  for (const ev of events) {
+    const row = element("div", "", "sec-row");
+    const left = element("div", "");
+    left.append(element("strong", ev.event_type));
+    left.append(element("span", ` · ${ev.actor} — ${ev.detail}`, "worker-details"));
+    const right = element("span", new Date(ev.created * 1000).toLocaleTimeString(), ev.severity === "high" ? "warn" : "worker-details");
+    row.append(left, right);
+    container.append(row);
+  }
+}
+
+async function refresh() {
+  const status = byId("connection");
+  try {
+    const data = await api("/api/state");
+    available = data.credits.available;
+    byId("renter-name").textContent = data.user || "student";
+    byId("balance").textContent = available;
+    byId("reserved").textContent = `${data.credits.reserved} reserved`;
+    byId("spent").textContent = `${data.credits.spent} spent`;
+    const metrics = data.metrics || {};
+    byId("metric-gor").textContent = metrics.gor != null && Number.isFinite(Number(metrics.gor))
+      ? `${Number(metrics.gor).toFixed(1)}%`
+      : "—";
+    byId("metric-recovery").textContent = metrics.meanRecoverySeconds != null && Number.isFinite(Number(metrics.meanRecoverySeconds))
+      ? `${Number(metrics.meanRecoverySeconds).toFixed(2)} s`
+      : "No retries yet";
+    const workersList = Array.isArray(data.workers) ? data.workers : [];
+    const attestedCount = workersList.filter((w) => Boolean(w.attested)).length;
+    byId("metric-attested").textContent = `${attestedCount}/${workersList.length}`;
+    const ledgerEl = byId("metric-ledger");
+    if (data.ledgerBalanced === undefined || data.ledgerBalanced === null) {
+      ledgerEl.textContent = "—";
+      ledgerEl.className = "";
+    } else {
+      ledgerEl.textContent = data.ledgerBalanced ? "Balanced" : "Mismatch";
+      ledgerEl.className = data.ledgerBalanced ? "good" : "warn";
+    }
+    const workersState = JSON.stringify(workersList);
+    if (workersState !== previousWorkers) {
+      renderWorkers(workersList);
+      previousWorkers = workersState;
+    }
+    const securityList = Array.isArray(data.securityEvents) ? data.securityEvents : [];
+    const securityState = JSON.stringify(securityList);
+    if (securityState !== previousSecurity) {
+      renderSecurityEvents(securityList);
+      previousSecurity = securityState;
+    }
+    const jobsList = Array.isArray(data.jobs) ? data.jobs : [];
+    const jobsState = JSON.stringify(jobsList);
+    if (jobsState !== previousJobs) {
+      const jobs = byId("jobs");
+      jobs.replaceChildren(...jobsList.map(renderJob));
+      if (!jobsList.length) jobs.append(element("p", "Queued jobs and results will appear here.", "empty"));
+      previousJobs = jobsState;
+    }
+    status.hidden = true;
+  } catch (error) {
+    status.textContent = error.status === 401 || error.status === 429
+      ? error.message
+      : `Could not refresh the lab. ${error.message}`;
+    status.hidden = false;
+  }
+  updateQuote();
+}
+
+function selectService(rendering) {
+  form.hidden = rendering;
+  renderForm.hidden = !rendering;
+  byId("select-training").setAttribute("aria-pressed", String(!rendering));
+  byId("select-blender").setAttribute("aria-pressed", String(rendering));
+}
+
+async function submitJob(payload, message, success) {
+  if (submitting) return;
+  submitting = true;
+  updateQuote();
+  try {
+    await api("/api/jobs", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload),
+    });
+    message.textContent = success;
+    await refresh();
+  } catch (error) {
+    message.textContent = error.message;
+  } finally {
+    submitting = false;
+    message.hidden = false;
+    updateQuote();
+  }
+}
+
+byId("select-training").addEventListener("click", () => selectService(false));
+byId("select-blender").addEventListener("click", () => selectService(true));
+form.addEventListener("change", updateQuote);
+renderForm.addEventListener("input", updateQuote);
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitJob({rates: selectedRates(), epochs: Number(byId("epochs").value)},
+    byId("form-message"), "Experiment queued.");
+});
+renderForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (byId("render-submit").disabled) return;
+  submitJob({kind: "blender", first: firstFrame.valueAsNumber, last: lastFrame.valueAsNumber},
+    byId("render-message"), "Render queued.");
+});
+
+async function poll() {
+  await refresh();
+  setTimeout(poll, 2000);
+}
+
+updateQuote();
+poll();
