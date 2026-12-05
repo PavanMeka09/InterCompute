@@ -1,0 +1,518 @@
+"""Single-coordinator API for an invited InterCompute pilot."""
+import base64
+import binascii
+import hmac
+import io
+import json
+import os
+import sqlite3
+import struct
+import time
+import uuid
+import zipfile
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import db as store
+import scheduler
+import security
+
+ROOT = Path(__file__).resolve().parent
+DB = Path(os.environ.get("INTERCOMPUTE_DB", "data/intercompute.sqlite"))
+LEASE_SECONDS = store.LEASE_SECONDS
+STARTING_CREDITS = store.STARTING_CREDITS
+LEARNING_RATES = (0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03)
+SERVICES = ("training", "blender")
+MAX_RENDER_FRAMES = 24
+MAX_PNG_SIZE = 512 * 1024
+MAX_CHECKPOINT_SIZE = 12 * 1024 * 1024
+SCHEMA = store.SCHEMA
+
+
+def initialize(db):
+    db.execute("PRAGMA journal_mode = WAL")
+    db.executescript(SCHEMA)
+    for table, column, definition in store.MIGRATIONS:
+        columns = {entry[1] for entry in db.execute(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+@contextmanager
+def transaction():
+    with store.transaction(DB) as conn:
+        yield conn
+
+
+@contextmanager
+def read_only():
+    with store.read_only(DB) as conn:
+        yield conn
+
+
+def expire(db, now):
+    store.expire(db, now)
+
+
+def balances(db, owner):
+    return store.balances(db, owner)
+
+
+def snapshot(db, now, owner):
+    jobs = [dict(row) for row in db.execute(
+        "SELECT * FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))]
+    trials = db.execute("""
+        SELECT trials.id,job,rate,epochs,status,worker,attempts,accuracy,seconds,gpu,error,frame,
+            recovery_seconds,checkpoint_epoch,resumed_from_epoch
+        FROM trials JOIN jobs ON jobs.id=trials.job WHERE owner=? ORDER BY trials.id
+    """, (owner,))
+    by_job = {job["id"]: [] for job in jobs}
+    for trial in trials:
+        by_job[trial["job"]].append(dict(trial))
+    for job in jobs:
+        job["trials"] = by_job[job["id"]]
+    workers = [
+        dict(row) for row in db.execute("""
+            SELECT workers.*, seen > ? AS online,
+                EXISTS(SELECT 1 FROM trials WHERE worker=workers.id AND status='running') AS busy,
+                COALESCE((SELECT SUM(amount) FROM credits WHERE worker=workers.id AND trial IN (
+                    SELECT trials.id FROM trials JOIN jobs ON jobs.id=trials.job WHERE owner=?
+                )),0) AS earned
+            FROM workers ORDER BY id
+        """, (now - LEASE_SECONDS, owner))
+    ]
+    for worker in workers:
+        worker["services"] = json.loads(worker["services"])
+        worker["attested"] = bool(worker["attested"])
+        claims = worker.get("total_claims") or 0
+        worker["churnRate"] = round((worker.get("churn_events") or 0) / claims, 3) if claims > 0 else 0.0
+    security_events = [
+        dict(row) for row in db.execute(
+            "SELECT id,created,event_type,actor,severity,detail FROM security_events ORDER BY id DESC LIMIT 12"
+        )
+    ]
+    credit_summary = balances(db, owner)
+    ledger_balanced = (
+        credit_summary["available"] + credit_summary["reserved"] + credit_summary["spent"] == STARTING_CREDITS
+        and store.verify_all_ledgers(db)
+    )
+    return {
+        "user": owner,
+        "jobs": jobs,
+        "workers": workers,
+        "credits": credit_summary,
+        "ledgerBalanced": ledger_balanced,
+        "leaseSeconds": LEASE_SECONDS,
+        "metrics": scheduler.compute_metrics(db),
+        "securityEvents": security_events,
+    }
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        self.status = status
+        self.message = message
+
+
+class Handler(BaseHTTPRequestHandler):
+    def respond(self, status, value, content_type="application/json", headers=None):
+        body = json.dumps(value).encode() if content_type == "application/json" else value
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for key, val in security.SECURITY_HEADERS.items():
+            self.send_header(key, val)
+        for key, val in (headers or {}).items():
+            self.send_header(key, val)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _limiter(self):
+        if not hasattr(self.server, "limiter"):
+            self.server.limiter = security.RateLimiter()
+        return self.server.limiter
+
+    def _nonces(self):
+        if not hasattr(self.server, "nonces"):
+            self.server.nonces = security.NonceStore()
+        return self.server.nonces
+
+    def _digests(self):
+        if not hasattr(self.server, "workload_digests"):
+            self.server.workload_digests = security.expected_workload_digests()
+        return self.server.workload_digests
+
+    def _audit(self, event_type, actor, detail, severity="warn"):
+        try:
+            with transaction() as db:
+                security.log_security_event_deduped(db, event_type, actor, detail, min_interval=10, severity=severity)
+        except sqlite3.Error:
+            pass
+
+    def renter(self):
+        client_ip = self.client_address[0]
+        if self._limiter().is_blocked(client_ip):
+            raise ApiError(429, "Too many failed authentication attempts")
+        supplied = self.headers.get("Authorization", "").encode()
+        for name, password in self.server.renters.items():
+            expected = base64.b64encode(f"{name}:{password}".encode())
+            if hmac.compare_digest(supplied, b"Basic " + expected):
+                return name
+        if supplied:
+            self._limiter().record_and_check(client_ip)
+            self._audit("auth_failed", client_ip, "Invalid renter credentials")
+        raise ApiError(401, "Sign in with a configured renter account")
+
+    def worker(self):
+        client_ip = self.client_address[0]
+        if self._limiter().is_blocked(f"w:{client_ip}"):
+            raise ApiError(429, "Too many failed worker authentication attempts")
+        supplied = self.headers.get("Authorization", "").encode()
+        for worker, token in self.server.tokens.items():
+            if hmac.compare_digest(supplied, f"Bearer {token}".encode()):
+                return worker
+        self._limiter().record_and_check(f"w:{client_ip}")
+        self._audit("worker_auth_failed", client_ip, "Unknown worker bearer token")
+        raise ApiError(403, "Unknown worker token")
+
+    def body(self, maximum=4096):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= maximum:
+                raise ValueError()
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError()
+            return data
+        except (ValueError, UnicodeError):
+            raise ApiError(400, "Expected a JSON object within the request size limit") from None
+
+    def do_GET(self):
+        self.handle_request()
+
+    def do_POST(self):
+        self.handle_request()
+
+    def handle_request(self):
+        path = urlsplit(self.path).path
+        try:
+            if path == "/api/worker/challenge":
+                worker = self.worker()
+                if self.command != "GET":
+                    raise ApiError(405, "Use GET")
+                result = {"nonce": self._nonces().issue(worker), "worker": worker}
+            elif path.startswith("/api/worker/"):
+                worker = self.worker()
+                if self.command != "POST":
+                    raise ApiError(405, "Use POST")
+                if path == "/api/worker/finish":
+                    maximum = 4 * ((MAX_PNG_SIZE + 2) // 3) + 4096
+                elif path == "/api/worker/checkpoint":
+                    maximum = 4 * ((MAX_CHECKPOINT_SIZE + 2) // 3) + 4096
+                else:
+                    maximum = 8192
+                data = self.body(maximum)
+                result = self.worker_action(path, worker, data)
+            else:
+                owner = self.renter()
+                assets = {
+                    "/": ("index.html", "text/html; charset=utf-8"),
+                    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                    "/style.css": ("style.css", "text/css; charset=utf-8"),
+                }
+                if self.command == "GET" and path in assets:
+                    name, mime = assets[path]
+                    return self.respond(200, (ROOT / "web" / name).read_bytes(), mime)
+                if self.command == "GET" and path.startswith("/api/frames/"):
+                    return self.frame_download(path.removeprefix("/api/frames/"), owner)
+                if self.command == "GET" and path.startswith("/api/renders/"):
+                    return self.render_download(path.removeprefix("/api/renders/"), owner)
+                if self.command == "GET" and path == "/api/state":
+                    now = time.time()
+                    with read_only() as db:
+                        needs_expire = db.execute("""
+                            SELECT 1 FROM trials JOIN jobs ON jobs.id=trials.job
+                            WHERE (status IN ('queued','running') AND deadline <= ?)
+                               OR (status='running' AND lease <= ?)
+                            LIMIT 1
+                        """, (now, now)).fetchone() is not None
+                        if not needs_expire:
+                            result = snapshot(db, now, owner)
+                    if needs_expire:
+                        with transaction() as db:
+                            expire(db, now)
+                            result = snapshot(db, now, owner)
+                elif self.command == "POST" and path == "/api/jobs":
+                    if self.headers.get("Content-Type") != "application/json":
+                        raise ApiError(415, "Use application/json")
+                    result = self.create_job(self.body(), owner)
+                elif self.command == "POST" and path.startswith("/api/cancel/"):
+                    if self.headers.get("Content-Type") != "application/json":
+                        raise ApiError(415, "Use application/json")
+                    self.body()
+                    result = self.cancel_job(path.removeprefix("/api/cancel/"), owner)
+                else:
+                    raise ApiError(404, "Unknown endpoint")
+            self.respond(200, result)
+        except ApiError as error:
+            headers = {"WWW-Authenticate": 'Basic realm="InterCompute"'} if error.status == 401 else {}
+            self.respond(error.status, {"error": error.message}, headers=headers)
+
+    def create_job(self, data, owner):
+        kind = data.get("kind", "training")
+        rates = data.get("rates")
+        epochs = data.get("epochs")
+        if kind == "blender":
+            first, last = data.get("first"), data.get("last")
+            if (type(first) is not int or type(last) is not int or not 1 <= first <= last <= 60
+                    or last - first + 1 > MAX_RENDER_FRAMES):
+                raise ApiError(400, "Choose up to 24 consecutive frames between 1 and 60")
+            tasks = [(0, 0, frame) for frame in range(first, last + 1)]
+        elif kind != "training":
+            raise ApiError(400, "Unknown GPU service")
+        elif (
+            not isinstance(rates, list) or not 1 <= len(rates) <= 6
+            or any(type(rate) not in (float, int) or rate not in LEARNING_RATES for rate in rates)
+            or len(set(rates)) != len(rates) or type(epochs) is not int or not 1 <= epochs <= 5
+        ):
+            raise ApiError(400, "Choose one to six distinct preset rates and one to five epochs")
+        else:
+            tasks = [(rate, epochs, None) for rate in rates]
+        with transaction() as db:
+            now = time.time()
+            expire(db, now)
+            if balances(db, owner)["available"] < len(tasks):
+                raise ApiError(409, "Insufficient available credits")
+            job = uuid.uuid4().hex[:12]
+            db.execute("INSERT INTO jobs(id,created,deadline,kind,owner) VALUES (?,?,?,?,?)", (job, now, now + 1800, kind, owner))
+            db.executemany("INSERT INTO trials(job,rate,epochs,frame) VALUES (?,?,?,?)",
+                           [(job, *task) for task in tasks])
+        return {"id": job}
+
+    def cancel_job(self, job, owner):
+        job_id = security.validate_hex_id(job, min_len=8, max_len=32)
+        if job_id is None:
+            raise ApiError(404, "Job not found")
+        with transaction() as db:
+            if db.execute("SELECT 1 FROM jobs WHERE id=? AND owner=?", (job_id, owner)).fetchone() is None:
+                raise ApiError(404, "Job not found")
+            expire(db, time.time())
+            db.execute("""
+                UPDATE trials SET status='cancelled', assignment=NULL, lease=NULL
+                WHERE job=? AND status IN ('queued','running')
+            """, (job_id,))
+        return {"ok": True}
+
+    def frame_download(self, trial_id, owner):
+        parsed_id = security.validate_positive_int(trial_id)
+        if parsed_id is None:
+            raise ApiError(404, "Frame is not ready")
+        with read_only() as db:
+            row = db.execute("""
+                SELECT png FROM rendered_frames JOIN trials ON trials.id=rendered_frames.trial
+                JOIN jobs ON jobs.id=trials.job WHERE trial=? AND owner=?
+            """, (parsed_id, owner)).fetchone()
+        if row is None:
+            raise ApiError(404, "Frame is not ready")
+        self.respond(200, row["png"], "image/png")
+
+    def render_download(self, job, owner):
+        job_id = security.validate_hex_id(job, min_len=8, max_len=32)
+        if job_id is None:
+            raise ApiError(404, "No frames are ready")
+        with read_only() as db:
+            frames = db.execute("""
+                SELECT frame,png FROM rendered_frames JOIN trials ON trials.id=rendered_frames.trial
+                JOIN jobs ON jobs.id=trials.job WHERE job=? AND owner=? ORDER BY frame
+            """, (job_id, owner)).fetchall()
+        if not frames:
+            raise ApiError(404, "No frames are ready")
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as output:
+            for row in frames:
+                output.writestr(f"frame-{row['frame']:04d}.png", row["png"])
+        self.respond(200, archive.getvalue(), "application/zip", {
+            "Content-Disposition": f'attachment; filename="intercompute-{job_id}.zip"',
+        })
+
+    def worker_action(self, path, worker, data):
+        action = path.removeprefix("/api/worker/")
+        with transaction() as db:
+            now = time.time()
+            expire(db, now)
+            if action in ("claim", "pause"):
+                gpu = data.get("gpu")
+                mode = data.get("mode")
+                services = data.get("services", ["training"])
+                uplink_mbps = data.get("uplink_mbps", 10.0)
+                if (not isinstance(gpu, str) or not 1 <= len(gpu) <= 120 or mode not in ("container", "native")
+                        or not isinstance(services, list) or not 1 <= len(services) <= len(SERVICES)
+                        or any(service not in SERVICES for service in services)
+                        or type(uplink_mbps) not in (int, float) or not 0.1 <= uplink_mbps <= 10000):
+                    raise ApiError(400, "Invalid worker capabilities")
+                attestation = data.get("attestation")
+                require_attestation = getattr(self.server, "require_attestation", False)
+                attested = 0
+                attestation_digest = None
+                if attestation is not None:
+                    nonce = attestation.get("nonce") if isinstance(attestation, dict) else None
+                    expected_nonce = self._nonces().consume(worker, nonce)
+                    ok, reason, digest = security.verify_evidence(
+                        self.server.tokens[worker], attestation, expected_nonce, self._digests(), now=now
+                    )
+                    if not ok:
+                        security.log_security_event(db, "attestation_rejected", worker, reason, severity="high", now=now)
+                        raise ApiError(403, reason)
+                    attested = 1
+                    attestation_digest = digest
+                    security.log_security_event_deduped(
+                        db, "attestation_verified", worker, f"RATS {digest}", min_interval=60, severity="info", now=now
+                    )
+                elif require_attestation and action == "claim":
+                    security.log_security_event_deduped(
+                        db, "attestation_missing", worker, "Rejected unattested claim", min_interval=30, severity="high", now=now
+                    )
+                    raise ApiError(403, "RATS attestation evidence required")
+                db.execute("""
+                    INSERT INTO workers(id,gpu,mode,seen,available,services,attested,attestation_digest,uplink_mbps)
+                    VALUES (?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET gpu=excluded.gpu, mode=excluded.mode,
+                        seen=excluded.seen, available=excluded.available, services=excluded.services,
+                        attested=CASE WHEN excluded.attested=1 THEN 1 ELSE workers.attested END,
+                        attestation_digest=COALESCE(excluded.attestation_digest, workers.attestation_digest),
+                        uplink_mbps=excluded.uplink_mbps
+                """, (worker, gpu, mode, now, action == "claim", json.dumps(services), attested, attestation_digest, float(uplink_mbps)))
+                if action == "pause":
+                    return {"ok": True}
+                if db.execute("SELECT 1 FROM trials WHERE worker=? AND status='running'", (worker,)).fetchone():
+                    return {"trial": None}
+                trial, score = scheduler.select_trial(db, worker, services)
+                if trial is None:
+                    return {"trial": None}
+                token = uuid.uuid4().hex
+                resumed_epoch = trial["checkpoint_epoch"] or 0
+                db.execute("UPDATE workers SET total_claims=total_claims+1 WHERE id=?", (worker,))
+                db.execute("""
+                    UPDATE trials SET status='running', worker=?, assignment=?, lease=?, attempts=attempts+1,
+                        gpu=?, error=NULL, resumed_from_epoch=?,
+                        recovery_seconds=COALESCE(? - interrupted_at,recovery_seconds), interrupted_at=NULL WHERE id=?
+                """, (worker, token, now + LEASE_SECONDS, gpu, resumed_epoch, now, trial["id"]))
+                payload = {
+                    "id": trial["id"], "rate": trial["rate"], "epochs": trial["epochs"],
+                    "frame": trial["frame"], "kind": trial["kind"],
+                    "assignment": token, "placement_cost": score,
+                }
+                if resumed_epoch > 0 and trial["checkpoint_data"]:
+                    payload["checkpoint_epoch"] = resumed_epoch
+                    payload["checkpoint_b64"] = base64.b64encode(trial["checkpoint_data"]).decode("ascii")
+                return {"trial": payload}
+            if action not in ("heartbeat", "finish", "fail", "release", "checkpoint"):
+                raise ApiError(404, "Unknown worker action")
+            trial_id, token = data.get("id"), data.get("assignment")
+            if type(trial_id) is not int or not isinstance(token, str):
+                raise ApiError(400, "Invalid assignment")
+            trial = db.execute("SELECT * FROM trials WHERE id=? AND worker=? AND assignment=?",
+                               (trial_id, worker, token)).fetchone()
+            if trial and trial["status"] == "complete" and action == "finish":
+                return {"ok": True}
+            if trial is None or trial["status"] != "running":
+                raise ApiError(409, "Assignment expired or was reassigned")
+            db.execute("UPDATE workers SET seen=? WHERE id=?", (now, worker))
+            if action == "heartbeat":
+                db.execute("UPDATE trials SET lease=? WHERE id=?", (now + LEASE_SECONDS, trial_id))
+            elif action == "checkpoint":
+                epoch = data.get("epoch")
+                encoded = data.get("checkpoint_b64")
+                if type(epoch) is not int or not 1 <= epoch <= trial["epochs"] or not isinstance(encoded, str):
+                    raise ApiError(400, "Invalid checkpoint payload")
+                try:
+                    raw = base64.b64decode(encoded, validate=True)
+                except (TypeError, ValueError, binascii.Error):
+                    raise ApiError(400, "Invalid checkpoint encoding") from None
+                if not 0 < len(raw) <= MAX_CHECKPOINT_SIZE:
+                    raise ApiError(400, "Checkpoint exceeds size limit")
+                db.execute("UPDATE trials SET checkpoint_epoch=?, checkpoint_data=?, lease=? WHERE id=?",
+                           (epoch, raw, now + LEASE_SECONDS, trial_id))
+            elif action == "finish":
+                accuracy, seconds = data.get("accuracy"), data.get("seconds")
+                if type(seconds) not in (int, float) or not 0 < seconds <= 1800:
+                    raise ApiError(400, "Invalid runtime")
+                if trial["frame"] is not None:
+                    png = decode_frame(data.get("png"))
+                    db.execute("INSERT INTO rendered_frames VALUES (?,?)", (trial_id, png))
+                    accuracy = None
+                elif type(accuracy) not in (int, float) or not 0 <= accuracy <= 1:
+                    raise ApiError(400, "Invalid training accuracy")
+                uplink = data.get("uplink_mbps")
+                if type(uplink) in (int, float) and 0.1 <= uplink <= 10000:
+                    db.execute("UPDATE workers SET uplink_mbps=? WHERE id=?", (float(uplink), worker))
+                db.execute("UPDATE trials SET status='complete',accuracy=?,seconds=?,lease=NULL,checkpoint_data=NULL WHERE id=?",
+                           (accuracy, seconds, trial_id))
+                db.execute("INSERT INTO credits VALUES (?,?,1,?)", (trial_id, worker, now))
+            else:
+                error = str(data.get("error", ""))[:240] if action == "fail" else "Owner reclaimed GPU"
+                status = "failed" if trial["attempts"] >= 3 else "queued"
+                db.execute("UPDATE workers SET churn_events=churn_events+1 WHERE id=?", (worker,))
+                db.execute("""
+                    UPDATE trials SET status=?, error=?, assignment=NULL, lease=NULL WHERE id=?
+                """, (status, error, trial_id))
+            return {"ok": True}
+
+
+def decode_frame(encoded):
+    try:
+        png = base64.b64decode(encoded, validate=True)
+        if (not 45 <= len(png) <= MAX_PNG_SIZE
+                or not png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+                or struct.unpack_from(">II", png, 16) != (640, 360)):
+            raise ValueError()
+        offset = 8
+        has_pixels = False
+        while offset + 12 <= len(png):
+            size, kind = struct.unpack_from(">I4s", png, offset)
+            end = offset + 12 + size
+            if end > len(png) or binascii.crc32(png[offset + 4:end - 4]) != int.from_bytes(png[end - 4:end], "big"):
+                break
+            if kind == b"IDAT" and size:
+                has_pixels = True
+            if kind == b"IEND":
+                if size == 0 and end == len(png) and has_pixels:
+                    return png
+                break
+            offset = end
+        raise ValueError()
+    except (TypeError, ValueError, binascii.Error):
+        raise ApiError(400, "Expected a PNG frame up to 512 KB") from None
+
+
+def main():
+    password = os.environ.get("INTERCOMPUTE_PASSWORD")
+    tokens = json.loads(os.environ.get("INTERCOMPUTE_WORKERS", "{}"))
+    renters = json.loads(os.environ.get("INTERCOMPUTE_RENTERS", "{}"))
+    if not isinstance(renters, dict):
+        raise SystemExit("INTERCOMPUTE_RENTERS must be a JSON object")
+    if password:
+        renters.setdefault("student", password)
+    if (not renters or any(not name or ":" in name or not isinstance(secret, str) or not secret
+                           for name, secret in renters.items())):
+        raise SystemExit("Configure INTERCOMPUTE_RENTERS or INTERCOMPUTE_PASSWORD")
+    if (not isinstance(tokens, dict) or not tokens
+            or any(not name or not isinstance(token, str) or not token for name, token in tokens.items())
+            or len(set(tokens.values())) != len(tokens)):
+        raise SystemExit("Set INTERCOMPUTE_PASSWORD and INTERCOMPUTE_WORKERS (JSON worker names to distinct tokens).")
+    store.initialize(DB)
+    bind = os.environ.get("INTERCOMPUTE_BIND", "127.0.0.1")
+    port = int(os.environ.get("INTERCOMPUTE_PORT", "8000"))
+    with ThreadingHTTPServer((bind, port), Handler) as server:
+        server.renters = renters
+        server.tokens = tokens
+        server.require_attestation = os.environ.get("INTERCOMPUTE_REQUIRE_ATTESTATION") == "1"
+        print(f"InterCompute at http://{bind}:{port}", flush=True)
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
