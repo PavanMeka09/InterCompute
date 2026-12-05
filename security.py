@@ -83,7 +83,7 @@ def sign_evidence(token, claims):
     return hmac.new(token.encode(), canonical_evidence_bytes(claims), hashlib.sha256).hexdigest()
 
 
-def verify_evidence(token, evidence, expected_nonce, expected_digests, now=None):
+def verify_evidence(token, evidence, expected_nonce, expected_digests, now=None, expected_claims=None):
     """Verify RATS attestation evidence; returns (ok, reason, evidence_hash)."""
     if not isinstance(evidence, dict):
         return False, "Missing attestation evidence", ""
@@ -94,6 +94,10 @@ def verify_evidence(token, evidence, expected_nonce, expected_digests, now=None)
     timestamp = evidence.get("timestamp")
     if type(timestamp) not in (int, float) or abs(now - timestamp) > NONCE_TTL_SECONDS:
         return False, "Attestation timestamp outside freshness window", ""
+    if expected_claims is not None:
+        for field in ("worker", "gpu", "mode", "services"):
+            if field in expected_claims and evidence.get(field) != expected_claims[field]:
+                return False, f"Attestation {field} does not match reported capability", ""
     digests = evidence.get("digests")
     if not isinstance(digests, dict):
         return False, "Missing workload measurement digests", ""

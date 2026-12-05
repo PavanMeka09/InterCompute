@@ -93,6 +93,21 @@ class Client:
         return result
 
 
+def parse_training_metrics(logs):
+    """Return the last valid training metrics JSON object from mixed stdout/stderr logs."""
+    for line in reversed(logs.splitlines()):
+        text = line.strip()
+        if not text.startswith("{"):
+            continue
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and "accuracy" in data and "seconds" in data:
+            return data
+    return None
+
+
 def execute(client, trial, image, blender):
     assignment = {key: trial[key] for key in ("id", "assignment")}
     name = f"intercompute-{uuid.uuid4().hex[:12]}"
@@ -193,14 +208,13 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                 if client.uplink_mbps is not None:
                     finish_payload["uplink_mbps"] = client.uplink_mbps
                 return "finish", finish_payload
-            try:
-                metrics = json.loads(logs.splitlines()[-1])
+            metrics = parse_training_metrics(logs)
+            if metrics is not None:
                 finish_payload = dict(assignment, accuracy=metrics["accuracy"], seconds=metrics["seconds"])
                 if client.uplink_mbps is not None:
                     finish_payload["uplink_mbps"] = client.uplink_mbps
                 return "finish", finish_payload
-            except (ValueError, IndexError, KeyError, TypeError):
-                return "fail", dict(assignment, error="Training did not return valid metrics")
+            return "fail", dict(assignment, error="Training did not return valid metrics")
         finally:
             if process.poll() is None:
                 try:

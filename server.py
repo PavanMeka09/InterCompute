@@ -31,15 +31,6 @@ MAX_CHECKPOINT_SIZE = 12 * 1024 * 1024
 SCHEMA = store.SCHEMA
 
 
-def initialize(db):
-    db.execute("PRAGMA journal_mode = WAL")
-    db.executescript(SCHEMA)
-    for table, column, definition in store.MIGRATIONS:
-        columns = {entry[1] for entry in db.execute(f"PRAGMA table_info({table})")}
-        if column not in columns:
-            db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
-
-
 @contextmanager
 def transaction():
     with store.transaction(DB) as conn:
@@ -246,11 +237,11 @@ class Handler(BaseHTTPRequestHandler):
                             expire(db, now)
                             result = snapshot(db, now, owner)
                 elif self.command == "POST" and path == "/api/jobs":
-                    if self.headers.get("Content-Type") != "application/json":
+                    if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
                     result = self.create_job(self.body(), owner)
                 elif self.command == "POST" and path.startswith("/api/cancel/"):
-                    if self.headers.get("Content-Type") != "application/json":
+                    if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
                     self.body()
                     result = self.cancel_job(path.removeprefix("/api/cancel/"), owner)
@@ -361,7 +352,8 @@ class Handler(BaseHTTPRequestHandler):
                     nonce = attestation.get("nonce") if isinstance(attestation, dict) else None
                     expected_nonce = self._nonces().consume(worker, nonce)
                     ok, reason, digest = security.verify_evidence(
-                        self.server.tokens[worker], attestation, expected_nonce, self._digests(), now=now
+                        self.server.tokens[worker], attestation, expected_nonce, self._digests(), now=now,
+                        expected_claims={"worker": worker, "gpu": gpu, "mode": mode, "services": services},
                     )
                     if not ok:
                         security.log_security_event(db, "attestation_rejected", worker, reason, severity="high", now=now)

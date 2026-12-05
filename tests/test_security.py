@@ -119,6 +119,32 @@ class SecurityTest(unittest.TestCase):
         self.assertTrue(state["workers"][0]["attested"])
         self.assertGreater(state["workers"][0]["uplink_mbps"], 0.0)
 
+    def test_rejects_outer_capability_mismatch_and_accepts_json_charset(self):
+        # Signed evidence says gpu='Test RTX', outer body claims 'Fake 4090'
+        evidence = self.build_attestation()
+        with self.assertRaises(urllib.error.HTTPError) as mismatch:
+            self.req("/api/worker/claim", {
+                "gpu": "Fake 4090", "mode": "container", "services": ["training"], "attestation": evidence
+            }, token="token-a")
+        with mismatch.exception:
+            self.assertEqual(mismatch.exception.code, 403)
+
+        # Content-Type with charset=utf-8 is accepted on POST /api/jobs
+        auth = f"Basic {base64.b64encode(b'student:test-password').decode()}"
+        request = urllib.request.Request(
+            self.url + "/api/jobs",
+            data=json.dumps({"rates": [0.001], "epochs": 1}).encode(),
+            headers={"Authorization": auth, "Content-Type": "application/json; charset=utf-8"},
+        )
+        with urllib.request.urlopen(request, timeout=5) as response:
+            self.assertEqual(response.status, 200)
+
+        # Trailing stderr warnings after metrics JSON do not break parse_training_metrics
+        logs = '{"event":"checkpoint","epoch":1}\n{"accuracy": 0.97, "seconds": 3.4}\nUserWarning: CUDA teardown\n'
+        parsed = worker.parse_training_metrics(logs)
+        self.assertEqual(parsed, {"accuracy": 0.97, "seconds": 3.4})
+        self.assertIsNone(worker.parse_training_metrics("UserWarning: no json here\n"))
+
 
 class SecurityUnitTest(unittest.TestCase):
     def test_rate_limiter_pruning_and_window_reset(self):
