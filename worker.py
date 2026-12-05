@@ -1,0 +1,294 @@
+"""Run InterCompute's bundled training and rendering workloads."""
+import argparse
+import base64
+import json
+import os
+import signal
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+import security
+
+ROOT = Path(__file__).resolve().parent
+STOP = threading.Event()
+MAX_RUNTIME = 600
+HEARTBEAT_SECONDS = 4
+
+
+class AssignmentLost(Exception):
+    pass
+
+
+class Client:
+    def __init__(self, url, token):
+        self.url = url.rstrip("/")
+        self.token = token
+        self.uplink_mbps = None
+        self._digest_mtimes = None
+        self._digest_cache = None
+
+    def _workload_digests(self):
+        mtimes = tuple(
+            (ROOT / name).stat().st_mtime_ns if (ROOT / name).is_file() else None
+            for name in security.WORKLOAD_FILES
+        )
+        if mtimes != self._digest_mtimes or self._digest_cache is None:
+            self._digest_cache = security.expected_workload_digests()
+            self._digest_mtimes = mtimes
+        return self._digest_cache
+
+    def get(self, action):
+        request = urllib.request.Request(
+            f"{self.url}/api/worker/{action}",
+            headers={"Authorization": f"Bearer {self.token}"},
+        )
+        with urllib.request.urlopen(request, timeout=4) as response:
+            return json.load(response)
+
+    def post(self, action, payload):
+        body = json.dumps(payload).encode()
+        request = urllib.request.Request(
+            f"{self.url}/api/worker/{action}", data=body,
+            headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
+        )
+        started = time.monotonic()
+        try:
+            with urllib.request.urlopen(request, timeout=4) as response:
+                result = json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code == 409:
+                raise AssignmentLost() from error
+            if 400 <= error.code < 500:
+                raise RuntimeError(f"Coordinator rejected {action}: HTTP {error.code}") from error
+            raise
+        if len(body) > 1024:
+            elapsed = max(time.monotonic() - started, 1e-4)
+            mbps = (len(body) * 8.0) / (elapsed * 1_000_000.0)
+            self.uplink_mbps = round(min(max(mbps, 0.1), 10000.0), 2)
+        return result
+
+    def attested_capabilities(self, capabilities):
+        challenge = self.get("challenge")
+        claims = {
+            "worker": challenge["worker"],
+            "nonce": challenge["nonce"],
+            "gpu": capabilities["gpu"],
+            "mode": capabilities["mode"],
+            "services": capabilities["services"],
+            "digests": self._workload_digests(),
+            "timestamp": time.time(),
+        }
+        claims["signature"] = security.sign_evidence(self.token, claims)
+        result = dict(capabilities, attestation=claims)
+        if self.uplink_mbps is not None:
+            result["uplink_mbps"] = self.uplink_mbps
+        return result
+
+
+def execute(client, trial, image, blender):
+    assignment = {key: trial[key] for key in ("id", "assignment")}
+    name = f"intercompute-{uuid.uuid4().hex[:12]}"
+    with tempfile.TemporaryDirectory() as directory:
+        return run_task(client, trial, assignment, name, image, blender, Path(directory))
+
+
+def run_task(client, trial, assignment, name, image, blender, directory):
+    rendering = trial.get("kind") == "blender"
+    destination = directory / "frame.png"
+    container_options = []
+    container_user = "65534:65534"
+    if rendering:
+        flags = [str(trial["frame"]), "/output/frame.png" if image else str(destination)]
+        native = [
+            blender, "--background", "--factory-startup", "--disable-autoexec",
+            "--python-exit-code", "1", "--threads", "2", "--python", str(ROOT / "render_blender.py"), "--",
+        ]
+        if image:
+            container_user = f"{os.getuid()}:{os.getgid()}"
+            container_options = ["--mount", f"type=bind,source={directory},target=/output"]
+    else:
+        ckpt_file = directory / "checkpoint.pt"
+        if trial.get("checkpoint_b64"):
+            ckpt_file.write_bytes(base64.b64decode(trial["checkpoint_b64"]))
+        flags = ["--rate", str(trial["rate"]), "--epochs", str(trial["epochs"]),
+                 "--checkpoint-dir", "/checkpoints" if image else str(directory)]
+        if trial.get("checkpoint_b64"):
+            flags.append("--resume")
+        native = [sys.executable, str(ROOT / "train.py")]
+        if image:
+            container_user = f"{os.getuid()}:{os.getgid()}"
+            container_options = ["--mount", f"type=bind,source={directory},target=/checkpoints"]
+    if image:
+        command = [
+            "docker", "run", "--rm", "--name", name, "--pull=never", "--gpus", "device=0",
+            "--network=none", "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
+            "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user", container_user,
+            "--pids-limit", "128", "--memory", "4g", "--cpus", "2",
+            *container_options, image, *flags,
+        ]
+    else:
+        command = [*native, *flags]
+    started = time.monotonic()
+    last_heartbeat = started
+    last_uploaded_epoch = trial.get("checkpoint_epoch", 0) or 0
+    log_offset = 0
+    log_buffer = b""
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=output)
+        try:
+            while process.poll() is None:
+                if STOP.wait(0.25):
+                    return "release", assignment
+                now = time.monotonic()
+                if not rendering:
+                    fd = output.fileno()
+                    while chunk := os.pread(fd, 65536, log_offset):
+                        log_offset += len(chunk)
+                        log_buffer += chunk
+                    if b"\n" in log_buffer:
+                        *lines, log_buffer = log_buffer.split(b"\n")
+                        for raw_line in lines:
+                            line = raw_line.decode(errors="replace").strip()
+                            if not line:
+                                continue
+                            try:
+                                event = json.loads(line)
+                            except ValueError:
+                                continue
+                            if event.get("event") == "checkpoint" and event.get("epoch", 0) > last_uploaded_epoch:
+                                ckpt_path = directory / "checkpoint.pt"
+                                if ckpt_path.is_file():
+                                    encoded = base64.b64encode(ckpt_path.read_bytes()).decode("ascii")
+                                    try:
+                                        client.post("checkpoint", dict(assignment, epoch=event["epoch"], checkpoint_b64=encoded))
+                                        last_uploaded_epoch = event["epoch"]
+                                    except AssignmentLost:
+                                        raise
+                                    except Exception as error:
+                                        print(f"Checkpoint upload failed (continuing): {error}", file=sys.stderr, flush=True)
+                if now - started >= MAX_RUNTIME:
+                    return "fail", dict(assignment, error="Workload exceeded 10 minutes")
+                if now - last_heartbeat >= HEARTBEAT_SECONDS:
+                    client.post("heartbeat", assignment)
+                    last_heartbeat = time.monotonic()
+            size = output.seek(0, os.SEEK_END)
+            output.seek(max(0, size - 8192))
+            logs = output.read().decode(errors="replace").strip()
+            if process.returncode != 0:
+                print(logs, file=sys.stderr, flush=True)
+                return "fail", dict(assignment, error="Worker process failed. See the worker log.")
+            if rendering:
+                if not destination.is_file() or not 0 < destination.stat().st_size <= 512 * 1024:
+                    return "fail", dict(assignment, error="Blender did not produce a frame within the size limit")
+                png = base64.b64encode(destination.read_bytes()).decode("ascii")
+                finish_payload = dict(assignment, png=png, seconds=time.monotonic() - started)
+                if client.uplink_mbps is not None:
+                    finish_payload["uplink_mbps"] = client.uplink_mbps
+                return "finish", finish_payload
+            try:
+                metrics = json.loads(logs.splitlines()[-1])
+                finish_payload = dict(assignment, accuracy=metrics["accuracy"], seconds=metrics["seconds"])
+                if client.uplink_mbps is not None:
+                    finish_payload["uplink_mbps"] = client.uplink_mbps
+                return "finish", finish_payload
+            except (ValueError, IndexError, KeyError, TypeError):
+                return "fail", dict(assignment, error="Training did not return valid metrics")
+        finally:
+            if process.poll() is None:
+                try:
+                    if image:
+                        subprocess.run(["docker", "rm", "-f", name], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, timeout=8, check=False)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--image", default="intercompute-trainer:local")
+    parser.add_argument("--native", action="store_true", help="Run bundled workloads without container isolation")
+    parser.add_argument("--blender", help="Path to Blender when using --native")
+    parser.add_argument("--blender-image", help="Local Blender worker image in container mode")
+    parser.add_argument("--render-only", action="store_true", help="Offer only the Blender service")
+    args = parser.parse_args()
+    token = os.environ.get("INTERCOMPUTE_WORKER_TOKEN")
+    if not token:
+        parser.error("Set INTERCOMPUTE_WORKER_TOKEN")
+    if (args.blender and not args.native) or (args.blender_image and args.native):
+        parser.error("Use --blender with --native or --blender-image in container mode")
+    blender = shutil.which(args.blender or "blender") if args.native else None
+    if blender:
+        blender = str(Path(blender).resolve())
+    if args.blender and blender is None:
+        parser.error("Blender executable could not be found")
+    rendering = bool(blender or args.blender_image)
+    if args.render_only and not rendering:
+        parser.error("Provide --blender-image or a native Blender executable for --render-only")
+    signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    try:
+        gpu = subprocess.check_output(
+            ["nvidia-smi", "--id=0", "--query-gpu=name", "--format=csv,noheader"],
+            text=True, timeout=10,
+        ).strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"GPU detection failed (nvidia-smi): {error}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    if not gpu:
+        print("GPU detection failed (nvidia-smi): no GPU reported", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    image = None if args.native else args.image
+    for required_image in (image if not args.render_only else None, args.blender_image):
+        if required_image:
+            subprocess.run(["docker", "image", "inspect", required_image], check=True, stdout=subprocess.DEVNULL)
+    services = [] if args.render_only else ["training"]
+    if rendering:
+        services.append("blender")
+    capabilities = {"gpu": gpu, "mode": "native" if args.native else "container", "services": services}
+    client = Client(args.url, token)
+    print(f"Worker online · {gpu} · {capabilities['mode']} · {', '.join(services)}", flush=True)
+    while not STOP.is_set():
+        try:
+            trial = client.post("claim", client.attested_capabilities(capabilities))["trial"]
+            if trial is None:
+                STOP.wait(1)
+                continue
+            is_frame = trial.get("kind") == "blender"
+            label = f"frame {trial['frame']}" if is_frame else f"learning rate {trial['rate']}"
+            print(f"Running task {trial['id']} · {label}", flush=True)
+            task_image = args.blender_image if is_frame else image
+            action, payload = execute(client, trial, task_image, blender)
+            for attempt in range(3):
+                try:
+                    client.post(action, payload)
+                    break
+                except (urllib.error.URLError, TimeoutError, ConnectionError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(1)
+            print(f"Task {trial['id']} · {action}", flush=True)
+        except AssignmentLost:
+            print("Assignment expired. Returning to the queue.", flush=True)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            print(f"Coordinator unavailable: {error}", file=sys.stderr, flush=True)
+            STOP.wait(2)
+    try:
+        pause_payload = dict(capabilities, uplink_mbps=client.uplink_mbps) if client.uplink_mbps is not None else capabilities
+        client.post("pause", pause_payload)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,16 @@
+FROM ubuntu:24.04 AS download
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://download.blender.org/release/Blender4.5/blender-4.5.3-linux-x64.tar.xz -o /tmp/blender.tar.xz \
+    && echo '975c58fcb244273838534bba771e64ad87739216b0f9b39a888531a49a72d845  /tmp/blender.tar.xz' | sha256sum -c - \
+    && mkdir /blender && tar -xJf /tmp/blender.tar.xz --strip-components=1 -C /blender
+
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgl1 libsm6 libx11-6 libxext6 libxfixes3 libxi6 libxkbcommon0 libxrender1 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=download /blender /opt/blender
+COPY render_blender.py /opt/intercompute/render_blender.py
+ENV HOME=/tmp NVIDIA_DRIVER_CAPABILITIES=compute,utility
+USER 65534:65534
+ENTRYPOINT ["timeout", "-k", "5s", "600s", "/opt/blender/blender", "--background", "--factory-startup", "--disable-autoexec", "--python-exit-code", "1", "--threads", "2", "--python", "/opt/intercompute/render_blender.py", "--"]
