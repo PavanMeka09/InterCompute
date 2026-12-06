@@ -226,8 +226,8 @@ def run(default_blender=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         url = f"http://127.0.0.1:{server.server_port}/#{secret}"
         print("Opening the local provider dashboard. Keep this window open.", flush=True)
-        if not webbrowser.open(url):
-            print(f"Open this address on this laptop: {url}", flush=True)
+        print(f"Open this address on this laptop: {url}", flush=True)
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
         try:
             server.serve_forever()
         finally:
