@@ -4,6 +4,7 @@ import ipaddress
 import json
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -16,6 +17,12 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
+MNIST_FILES = (
+    "train-images-idx3-ubyte.gz",
+    "train-labels-idx1-ubyte.gz",
+    "t10k-images-idx3-ubyte.gz",
+    "t10k-labels-idx1-ubyte.gz",
+)
 
 
 def coordinator_origin(raw):
@@ -39,9 +46,103 @@ def coordinator_origin(raw):
         raise ValueError("Enter an HTTPS coordinator URL, or an HTTP address on your private LAN.") from None
 
 
+def find_blender(default_blender=None, override=""):
+    """Locate a Blender executable from explicit override, default, PATH, or common install dirs."""
+    candidate = (override or "").strip().strip('"') or default_blender
+    if candidate:
+        resolved = shutil.which(candidate) or (candidate if Path(candidate).is_file() else None)
+        if resolved:
+            return str(Path(resolved).resolve())
+        return None
+    on_path = shutil.which("blender")
+    if on_path:
+        return str(Path(on_path).resolve())
+    exe_name = "blender.exe" if os.name == "nt" else "blender"
+    search_patterns = [
+        *(base / "data" / "tools" / "blender-*" / exe_name for base in (Path.cwd(), ROOT, Path.home() / "InterCompute")),
+        Path.home() / "blender-*" / exe_name,
+    ]
+    if os.name == "nt":
+        pf = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        search_patterns.append(pf / "Blender Foundation" / "Blender *" / exe_name)
+    else:
+        search_patterns.extend([
+            Path("/opt") / "blender*" / exe_name,
+            Path.home() / ".local" / "bin" / exe_name,
+            Path("/snap/bin") / exe_name,
+        ])
+    for pattern in search_patterns:
+        matches = [pattern] if "*" not in str(pattern) else sorted(pattern.parent.parent.glob(f"{pattern.parent.name}/{pattern.name}"), reverse=True)
+        for match in matches:
+            if match.is_file() and (os.name == "nt" or os.access(match, os.X_OK)):
+                return str(match.resolve())
+    return None
+
+
+def find_ml_runtime():
+    """Detect (python_executable, mnist_dataset_dir) if CUDA PyTorch and MNIST data are available."""
+    env_py = os.environ.get("INTERCOMPUTE_PYTHON")
+    env_data = os.environ.get("INTERCOMPUTE_DATASET")
+    if env_py and env_data:
+        return env_py, env_data
+
+    bases = (Path.cwd(), ROOT, Path.home() / "InterCompute")
+    dataset_dir = None
+    for candidate_dir in (
+        Path(env_data) if env_data else None,
+        *(base / "data" / "mnist" for base in bases),
+    ):
+        if candidate_dir and all((candidate_dir / f).is_file() for f in MNIST_FILES):
+            dataset_dir = str(candidate_dir.resolve())
+            break
+    if not dataset_dir:
+        return None, None
+
+    py_candidates = []
+    if env_py:
+        py_candidates.append(env_py)
+    for base in bases:
+        venv_py = base / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if venv_py.is_file():
+            py_candidates.append(str(venv_py))
+    if not getattr(sys, "frozen", False):
+        py_candidates.append(sys.executable)
+
+    seen = set()
+    for py in py_candidates:
+        if not py or py in seen:
+            continue
+        seen.add(py)
+        try:
+            res = subprocess.run(
+                [py, "-c", "import torch; raise SystemExit(0 if torch.cuda.is_available() else 1)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0:
+                return py, dataset_dir
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None, None
+
+
+def has_docker_blender():
+    """Return True on Linux if Docker and intercompute-blender:local image exist."""
+    if os.name == "nt" or not shutil.which("docker"):
+        return False
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", "intercompute-blender:local"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+        )
+        return res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class ProviderSession:
     def __init__(self, default_blender):
-        self.default_blender = default_blender
+        self.default_blender = find_blender(default_blender)
         self.process = None
         self.activity = deque(maxlen=80)
         self.lock = threading.Lock()
@@ -49,8 +150,20 @@ class ProviderSession:
         self.task = None
         self.completed = 0
         self.gpu = None
+        self.ml_python = None
+        self.ml_dataset = None
+        self.docker_blender = False
         self.stop_gpu = threading.Event()
         threading.Thread(target=self.poll_gpu, daemon=True).start()
+        threading.Thread(target=self.probe_runtimes, daemon=True).start()
+
+    def probe_runtimes(self):
+        ml_py, ml_data = find_ml_runtime()
+        docker_bl = has_docker_blender()
+        with self.lock:
+            self.ml_python = ml_py
+            self.ml_dataset = ml_data
+            self.docker_blender = docker_bl
 
     def poll_gpu(self):
         while not self.stop_gpu.is_set():
@@ -66,45 +179,86 @@ class ProviderSession:
                 self.gpu = None
             self.stop_gpu.wait(4)
 
+    def detected_services(self, blender_override=""):
+        blender = find_blender(self.default_blender, blender_override)
+        ml_ready = bool(self.ml_python and self.ml_dataset)
+        services = []
+        if ml_ready:
+            services.extend(["training", "training-upload"])
+        if blender or self.docker_blender:
+            services.append("blender")
+        if self.docker_blender and not ml_ready:
+            services.append("blender-upload")
+        return {
+            "blender": blender or "",
+            "mlReady": ml_ready,
+            "dockerBlender": self.docker_blender,
+            "services": services,
+        }
+
     def snapshot(self):
         with self.lock:
-            return {"status": self.status, "task": self.task, "completed": self.completed,
-                    "activity": list(self.activity), "gpu": self.gpu, "blender": self.default_blender or "",
-                    "linux": os.name != "nt",
-                    "mlReady": bool(os.environ.get("INTERCOMPUTE_PYTHON") and os.environ.get("INTERCOMPUTE_DATASET"))}
+            caps = self.detected_services()
+            return {
+                "status": self.status, "task": self.task, "completed": self.completed,
+                "activity": list(self.activity), "gpu": self.gpu,
+                "blender": caps["blender"],
+                "linux": os.name != "nt",
+                "mlReady": caps["mlReady"],
+                "dockerBlender": caps["dockerBlender"],
+                "services": caps["services"],
+            }
 
     def start(self, data):
-        options = ("url", "token", "mode", "blender")
-        if any(not isinstance(data.get(key, ""), str) for key in options):
-            raise ValueError("Invalid provider settings.")
+        for key in ("url", "token", "blender"):
+            if not isinstance(data.get(key, ""), str):
+                raise ValueError("Invalid provider settings.")
         url = coordinator_origin(data.get("url", ""))
         token = data.get("token", "").strip()
         if not token or len(token) > 512:
             raise ValueError("Enter the provider token from the coordinator operator.")
-        mode = data.get("mode")
-        blender = data.get("blender", "").strip().strip('"') or self.default_blender
+
+        with self.lock:
+            if self.process is not None:
+                raise ValueError("Stop the current worker before starting another.")
+            ml_py, ml_data = self.ml_python, self.ml_dataset
+            docker_bl = self.docker_blender
+
+        blender_input = data.get("blender", "").strip().strip('"')
+        blender = find_blender(self.default_blender, blender_input)
+        if blender_input and not blender:
+            raise ValueError("The specified Blender executable could not be found.")
+        has_ml = bool(ml_py and ml_data)
+        has_blender = bool(blender)
+
+        if not has_ml and not has_blender and not docker_bl:
+            raise ValueError("No supported GPU runtime detected. Install Blender 4.5 LTS (or enter its path) or CUDA PyTorch.")
+
         args = ["--url", url]
-        if mode in ("native-render", "native-both", "native-ml"):
-            args.append("--native")
-            if mode != "native-ml":
-                if not blender:
-                    raise ValueError("Enter the full Blender executable path.")
-                args.extend(("--blender", blender))
-            if mode == "native-render":
-                args.append("--render-only")
-            elif not self.snapshot()["mlReady"]:
-                raise ValueError("Set INTERCOMPUTE_PYTHON and INTERCOMPUTE_DATASET before starting ML.")
-            if mode == "native-ml":
-                args.append("--training-only")
-        elif mode == "container-render" and os.name != "nt":
+        if docker_bl and not has_ml and not blender_input:
             args.extend(("--render-only", "--blender-image", "intercompute-blender:local", "--allow-scene-uploads"))
         else:
-            raise ValueError("Choose a supported provider mode.")
+            args.append("--native")
+            if has_blender and has_ml:
+                args.extend(("--blender", blender))
+            elif has_blender:
+                args.extend(("--blender", blender, "--render-only"))
+            elif has_ml:
+                args.append("--training-only")
+
         executable = [sys.executable] if getattr(sys, "frozen", False) else [
             sys.executable, str(ROOT / "provider.py"),
         ]
-        environment = dict(os.environ, INTERCOMPUTE_WORKER_TOKEN=token, PYTHONUNBUFFERED="1",
-                           PYTHONIOENCODING="utf-8")
+        environment = dict(
+            os.environ,
+            INTERCOMPUTE_WORKER_TOKEN=token,
+            PYTHONUNBUFFERED="1",
+            PYTHONIOENCODING="utf-8",
+        )
+        if has_ml:
+            environment["INTERCOMPUTE_PYTHON"] = ml_py
+            environment["INTERCOMPUTE_DATASET"] = ml_data
+
         with self.lock:
             if self.process is not None:
                 raise ValueError("Stop the current worker before starting another.")

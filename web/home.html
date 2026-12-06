@@ -7,25 +7,34 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body class="portal">
-  <header class="top"><div class="shell bar"><a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute</a><a class="portal-link" href="/dashboard">Open dashboard</a></div></header>
+  <header class="top">
+    <div class="shell bar">
+      <a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute <span class="brand-tag">Campus GPU Lab</span></a>
+      <a class="portal-button small-btn" href="/dashboard">Open workspace</a>
+    </div>
+  </header>
   <main class="shell">
     <section class="heading portal-heading">
-      <div><h1>Campus GPU Lab</h1><p>Run ML training sweeps and Blender renders on GPUs shared by campus providers.</p></div>
+      <div>
+        <div class="eyebrow">Peer-to-Peer Campus GPU Pool</div>
+        <h1>Campus GPU Lab</h1>
+        <p class="auth-lead">Run ML training sweeps and Blender 4.5 CUDA renders on GPUs shared by campus providers.</p>
+      </div>
     </section>
-    <div class="layout">
+    <div class="layout portal-grid">
       <section class="panel portal-panel">
-        <h2>Submit a job</h2>
-        <p>Sign in with your campus lab account to choose a service, track progress, and download your results.</p>
-        <a class="portal-button" href="/dashboard">Open renter dashboard</a>
+        <h2>Submit a compute job</h2>
+        <p>Sign in with your campus lab account to run MNIST sweeps, upload custom CSV datasets, or render Blender animations and download results.</p>
+        <a class="portal-button" href="/dashboard">Open renter workspace</a>
       </section>
       <section class="panel portal-panel" id="provider">
         <h2>Share your GPU</h2>
         <p>Download the provider app, open its dashboard, and enter the coordinator HTTPS address and token supplied by your lab operator.</p>
         <div class="provider-downloads">
-          <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.2.0/InterCompute-Provider-Windows-x64.exe">Windows x64 · EXE</a>
-          <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.2.0/InterCompute-Provider-Linux-x64">Linux x64 · executable</a>
+          <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Windows-x64.exe">Windows x64 · EXE</a>
+          <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Linux-x64">Linux x64 · executable</a>
         </div>
-        <p>Requires an NVIDIA GPU and a driver. Blender rendering also requires Blender. Optional ML training uses a local CUDA-enabled PyTorch environment.</p>
+        <p class="worker-details">Requires an NVIDIA GPU and driver. Blender rendering requires Blender; optional ML training uses a local CUDA PyTorch environment.</p>
       </section>
     </div>
   </main>

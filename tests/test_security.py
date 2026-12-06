@@ -145,6 +145,47 @@ class SecurityTest(unittest.TestCase):
         self.assertEqual(parsed, {"accuracy": 0.97, "seconds": 3.4})
         self.assertIsNone(worker.parse_training_metrics("UserWarning: no json here\n"))
 
+    def test_session_cookie_login_logout_and_public_ui(self):
+        # Root HTML loads cleanly without Basic Auth modal
+        with urllib.request.urlopen(self.url + "/", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn(b"Sign in to workspace", resp.read())
+
+        # UI fetch on /api/state gets 401 without WWW-Authenticate header
+        ui_req = urllib.request.Request(self.url + "/api/state", headers={"X-InterCompute-UI": "1"})
+        with self.assertRaises(urllib.error.HTTPError) as ui_err:
+            urllib.request.urlopen(ui_req, timeout=5)
+        with ui_err.exception:
+            self.assertEqual(ui_err.exception.code, 401)
+            self.assertIsNone(ui_err.exception.headers.get("WWW-Authenticate"))
+
+        # Login issues signed HttpOnly cookie
+        login_req = urllib.request.Request(
+            self.url + "/api/login",
+            data=json.dumps({"username": "student", "password": "test-password"}).encode(),
+            headers={"Content-Type": "application/json", "X-InterCompute-UI": "1"},
+        )
+        with urllib.request.urlopen(login_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            set_cookie = resp.headers.get("Set-Cookie", "")
+            self.assertIn("intercompute_session=", set_cookie)
+            self.assertIn("HttpOnly", set_cookie)
+        cookie_pair = set_cookie.split(";", 1)[0]
+
+        # Cookie authenticates /api/state
+        authed_req = urllib.request.Request(self.url + "/api/state", headers={"Cookie": cookie_pair})
+        with urllib.request.urlopen(authed_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.load(resp)["user"], "student")
+
+        # Logout clears cookie
+        logout_req = urllib.request.Request(
+            self.url + "/api/logout", data=b"{}", headers={"Content-Type": "application/json", "Cookie": cookie_pair}
+        )
+        with urllib.request.urlopen(logout_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertIn("Max-Age=0", resp.headers.get("Set-Cookie", ""))
+
 
 class SecurityUnitTest(unittest.TestCase):
     def test_rate_limiter_pruning_and_window_reset(self):

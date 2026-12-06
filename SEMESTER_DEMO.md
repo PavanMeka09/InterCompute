@@ -11,7 +11,7 @@ InterCompute lets students run ML training sweeps and Blender animation renders 
 | Scheduling and recovery | Capability matching, leases, interrupted task reassignment, and measured queue wait from lease expiry to reassignment. |
 | ML runtime | Fixed public MNIST training sweep and ranked accuracy results. |
 | Blender and worker runtime | CUDA turntable rendering, individual frame previews, ZIP export, and worker setup. |
-| Dashboard and QA | Two-service submission and job history, failure demo, and regression verification. |
+| Telemetry frontend & integration verification | Serialized DOM-diffed live telemetry UI (GOR, RATS, uplink/churn), multi-worker failover testing, and 23-test regression verification. |
 
 These are ownership areas for the presentation. Record actual implementation contributions separately.
 

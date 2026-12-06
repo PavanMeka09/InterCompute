@@ -290,9 +290,16 @@ def main():
         print("GPU detection failed (nvidia-smi): no GPU reported", file=sys.stderr, flush=True)
         raise SystemExit(1)
     image = None if args.native else args.image
-    for required_image in (image if not args.render_only else None, args.blender_image):
+    for required_image in (image if not args.render_only and not args.training_only else None, args.blender_image):
         if required_image:
-            subprocess.run(["docker", "image", "inspect", required_image], check=True, stdout=subprocess.DEVNULL)
+            try:
+                subprocess.run(
+                    ["docker", "image", "inspect", required_image],
+                    check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+            except (OSError, subprocess.SubprocessError):
+                print(f"Docker image '{required_image}' is not available locally.", file=sys.stderr, flush=True)
+                raise SystemExit(1)
     services = [] if args.render_only else ["training"]
     if rendering:
         services.append("blender")

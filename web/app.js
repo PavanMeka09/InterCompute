@@ -1,22 +1,64 @@
 "use strict";
 
 const byId = (id) => document.getElementById(id);
+const authGate = byId("auth-gate");
+const workspace = byId("workspace");
+const loginForm = byId("login-form");
+const loginUsername = byId("login-username");
+const loginPassword = byId("login-password");
+const loginError = byId("login-error");
+const loginSubmit = byId("login-submit");
+const togglePassword = byId("toggle-password");
+const logoutBtn = byId("logout-btn");
+const userPill = byId("user-pill");
+const syncPill = byId("last-sync");
+const syncText = byId("sync-text");
+
 const form = byId("new-job");
 const renderForm = byId("new-render");
 const selectedRates = () => Array.from(form.querySelectorAll("input:checked"), (input) => Number(input.value));
 const firstFrame = byId("first-frame");
 const lastFrame = byId("last-frame");
+const datasetSource = byId("dataset-source");
+const sceneSource = byId("scene-source");
+const datasetFile = byId("dataset-file");
+const sceneFile = byId("scene-file");
+const serviceLabels = {
+  training: "MNIST",
+  blender: "Blender",
+  "training-upload": "Custom CSV",
+  "blender-upload": "Scene uploads",
+};
+
 let available = null;
 let submitting = false;
 let previousJobs = "";
 let previousWorkers = "";
 let previousSecurity = "";
-const datasetSource = byId("dataset-source");
-const sceneSource = byId("scene-source");
-const datasetFile = byId("dataset-file");
-const sceneFile = byId("scene-file");
-const serviceLabels = {"training": "MNIST", "blender": "Blender", "training-upload": "Custom CSV", "blender-upload": "Scene uploads"};
 let providers = [];
+let pollTimer = null;
+
+function showAuthGate(message) {
+  authGate.hidden = false;
+  workspace.hidden = true;
+  userPill.hidden = true;
+  logoutBtn.hidden = true;
+  syncPill.hidden = true;
+  if (message) {
+    loginError.textContent = message;
+    loginError.hidden = false;
+  } else {
+    loginError.hidden = true;
+  }
+}
+
+function showWorkspace() {
+  authGate.hidden = true;
+  workspace.hidden = false;
+  userPill.hidden = false;
+  logoutBtn.hidden = false;
+  syncPill.hidden = false;
+}
 
 function inputError(field, limit, service) {
   if (!field.files.length) return "Choose an input file.";
@@ -36,13 +78,14 @@ function encodeInput(file) {
   });
 }
 
-async function api(path, options) {
-  const response = await fetch(new URL(path, window.location.origin), options);
+async function api(path, options = {}) {
+  const headers = {"X-InterCompute-UI": "1", ...(options.headers || {})};
+  const response = await fetch(new URL(path, window.location.origin), {...options, headers});
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     let message = body.error || `Request failed (HTTP ${response.status})`;
     if (response.status === 401) {
-      message = `Authentication required (401): ${body.error || "Sign in with a configured renter account."}`;
+      message = body.error || "Sign in with a configured renter account.";
     } else if (response.status === 429) {
       message = `Rate limited (429): ${body.error || "Too many requests; please wait before retrying."}`;
     }
@@ -128,11 +171,18 @@ function renderJob(job) {
   const completed = job.trials.filter((trial) => trial.status === "complete").length;
   head.append(title, element("span", `${completed}/${job.trials.length} complete`, "job-meta"));
   card.append(head);
-  const progress = element("progress", "", "job-progress");
-  progress.max = job.trials.length;
-  progress.value = completed;
-  progress.setAttribute("aria-label", "Completed tasks");
-  card.append(progress);
+
+  const track = element("div", "", "progress-track");
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-valuemin", "0");
+  track.setAttribute("aria-valuemax", String(job.trials.length));
+  track.setAttribute("aria-valuenow", String(completed));
+  const fill = element("div", "", "progress-fill");
+  const pct = job.trials.length ? Math.round((completed / job.trials.length) * 100) : 0;
+  fill.style.width = `${pct}%`;
+  track.append(fill);
+  card.append(track);
+
   const running = job.trials.filter((trial) => trial.status === "running").length;
   const queued = job.trials.filter((trial) => trial.status === "queued").length;
   const terminal = job.trials.length - completed - running - queued;
@@ -143,7 +193,7 @@ function renderJob(job) {
     card.append(element("p", `${recovered.length} reassigned after lease expiry · Latest queue wait ${last.recovery_seconds.toFixed(1)} s`, "worker-details"));
   }
   if (job.trials.some((trial) => ["queued", "running"].includes(trial.status))) {
-    const stop = element("button", "Cancel remaining tasks");
+    const stop = element("button", "Cancel remaining tasks", "ghost-btn small");
     stop.type = "button";
     stop.addEventListener("click", async () => {
       if (!window.confirm("Cancel the unfinished tasks and release their reserved credits?")) return;
@@ -184,8 +234,8 @@ function renderJob(job) {
   const labels = rendering
     ? ["Frame", ...columns, "Runtime"]
     : ["Learning rate", ...columns, "Accuracy", "Runtime", ...(job.input_name ? ["Model"] : [])];
-  for (const label of labels) {
-    const cell = element("th", label);
+  for (const labelText of labels) {
+    const cell = element("th", labelText);
     cell.scope = "col";
     header.append(cell);
   }
@@ -252,6 +302,7 @@ async function refresh() {
   const status = byId("connection");
   try {
     const data = await api("/api/state");
+    showWorkspace();
     available = data.credits.available;
     byId("renter-name").textContent = data.user || "student";
     byId("balance").textContent = available;
@@ -293,7 +344,8 @@ async function refresh() {
       byId(`task-${state}`).textContent = tasks.filter((task) => task.status === state).length;
     }
     byId("task-retried").textContent = tasks.filter((task) => task.attempts > 1).length;
-    byId("last-sync").textContent = `Live · Last update ${new Date().toLocaleTimeString()}`;
+    syncPill.classList.remove("offline");
+    syncText.textContent = `Live · ${new Date().toLocaleTimeString()}`;
     const jobsState = JSON.stringify(jobsList);
     if (jobsState !== previousJobs) {
       const jobs = byId("jobs");
@@ -302,15 +354,69 @@ async function refresh() {
       previousJobs = jobsState;
     }
     status.hidden = true;
+    updateQuote();
+    return true;
   } catch (error) {
-    byId("last-sync").textContent = "Live updates unavailable";
-    status.textContent = error.status === 401 || error.status === 429
+    if (error.status === 401) {
+      showAuthGate("");
+      return false;
+    }
+    syncPill.classList.add("offline");
+    syncText.textContent = "Reconnecting…";
+    status.textContent = error.status === 429
       ? error.message
       : `Could not refresh the lab. ${error.message}`;
     status.hidden = false;
+    updateQuote();
+    return true;
   }
-  updateQuote();
 }
+
+function schedulePoll() {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(async () => {
+    const signedIn = await refresh();
+    if (signedIn) schedulePoll();
+  }, 2000);
+}
+
+loginForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  loginSubmit.disabled = true;
+  loginError.hidden = true;
+  try {
+    await api("/api/login", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({username: loginUsername.value.trim(), password: loginPassword.value}),
+    });
+    loginPassword.value = "";
+    previousJobs = previousWorkers = previousSecurity = "";
+    const ok = await refresh();
+    if (ok) schedulePoll();
+  } catch (error) {
+    loginError.textContent = error.message;
+    loginError.hidden = false;
+  } finally {
+    loginSubmit.disabled = false;
+  }
+});
+
+togglePassword.addEventListener("click", () => {
+  const hidden = loginPassword.type === "password";
+  loginPassword.type = hidden ? "text" : "password";
+  togglePassword.textContent = hidden ? "Hide" : "Show";
+});
+
+logoutBtn.addEventListener("click", async () => {
+  clearTimeout(pollTimer);
+  try {
+    await api("/api/logout", {method: "POST", headers: {"Content-Type": "application/json"}, body: "{}"});
+  } catch (_) {}
+  available = null;
+  previousJobs = previousWorkers = previousSecurity = "";
+  showAuthGate("");
+});
 
 function selectService(rendering) {
   form.hidden = rendering;
@@ -368,10 +474,7 @@ renderForm.addEventListener("submit", (event) => {
     byId("render-message"), "Render queued.", sceneSource.value === "upload" ? sceneFile.files[0] : null);
 });
 
-async function poll() {
-  await refresh();
-  setTimeout(poll, 2000);
-}
-
 updateInputs();
-poll();
+refresh().then((signedIn) => {
+  if (signedIn) schedulePoll();
+});

@@ -10,6 +10,8 @@ export const config = {
   rewrites: [
     ...(origin ? [
       { source: "/dashboard", destination: `${origin}/` },
+      { source: "/api/login", destination: `${origin}/api/login` },
+      { source: "/api/logout", destination: `${origin}/api/logout` },
       { source: "/api/state", destination: `${origin}/api/state` },
       { source: "/api/jobs", destination: `${origin}/api/jobs` },
       { source: "/api/cancel/:id", destination: `${origin}/api/cancel/:id` },

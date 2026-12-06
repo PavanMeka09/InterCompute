@@ -8,96 +8,197 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
-  <header class="top"><div class="shell bar"><a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute</a><span class="lab">Campus GPU Lab · <strong id="renter-name">—</strong></span></div></header>
+  <header class="top">
+    <div class="shell bar">
+      <a href="/" class="brand">
+        <span class="mark" aria-hidden="true">▦</span>
+        <span>InterCompute</span>
+        <span class="brand-tag">Campus GPU Lab</span>
+      </a>
+      <div class="bar-right">
+        <span id="last-sync" class="sync-pill" hidden><span class="dot" aria-hidden="true"></span><span id="sync-text">Connecting…</span></span>
+        <span id="user-pill" class="user-pill" hidden>Signed in as <strong id="renter-name">—</strong></span>
+        <button type="button" id="logout-btn" class="ghost-btn" hidden>Sign out</button>
+      </div>
+    </div>
+  </header>
+
   <main class="shell">
-    <div class="heading">
-      <div><h1>GPU workspace</h1><p>Submit jobs, watch the GPU pool, and download your results.</p></div>
-      <div class="balance"><strong id="balance">—</strong><span>test credits available</span></div>
-    </div>
-    <section class="metrics-bar" aria-label="Your live task activity">
-      <div class="metric-card"><span>Queued</span><strong id="task-queued">—</strong></div>
-      <div class="metric-card"><span>Running</span><strong id="task-running">—</strong></div>
-      <div class="metric-card"><span>Completed</span><strong id="task-complete">—</strong></div>
-      <div class="metric-card"><span>Retried</span><strong id="task-retried">—</strong></div>
-    </section>
-    <section class="metrics-bar" aria-label="Runtime and security metrics">
-      <div class="metric-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong></div>
-      <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong></div>
-      <div class="metric-card"><span>RATS attested workers</span><strong id="metric-attested">—</strong></div>
-      <div class="metric-card"><span>Credit ledger</span><strong id="metric-ledger">—</strong></div>
-    </section>
-    <p id="last-sync" class="worker-details"></p>
-    <p id="connection" role="status" aria-live="polite" hidden></p>
-    <div class="layout">
-      <section class="panel" aria-label="Submit a GPU job">
-        <div class="services" role="group" aria-label="GPU service">
-          <button type="button" id="select-training" aria-pressed="true" aria-controls="new-job">Train a model</button>
-          <button type="button" id="select-blender" aria-pressed="false" aria-controls="new-render">Blender render</button>
+    <section id="auth-gate" class="auth-gate" aria-label="Sign in to InterCompute">
+      <div class="auth-hero">
+        <div class="eyebrow">Peer-to-Peer Campus GPU Pool</div>
+        <h1>Rent idle campus GPUs.<br>Run ML &amp; Blender faster.</h1>
+        <p class="auth-lead">
+          Submit PyTorch training sweeps, custom CSV classifiers, or Blender 4.5 CUDA renders across
+          enrolled laptops with lease recovery and RFC 9334 RATS attestation.
+        </p>
+        <div class="feature-grid">
+          <div class="feature-item">
+            <strong>ML Sweeps &amp; Checkpoints</strong>
+            <span>MNIST &amp; custom CSV models with epoch-level failover resume.</span>
+          </div>
+          <div class="feature-item">
+            <strong>Blender CUDA Rendering</strong>
+            <span>Distributed frame rendering, live previews, and one-click ZIP export.</span>
+          </div>
+          <div class="feature-item">
+            <strong>RATS Security Gate</strong>
+            <span>Challenge-nonce attestation, workload hashing, and isolated renter wallets.</span>
+          </div>
+          <div class="feature-item">
+            <strong>Risk-Adjusted Scheduling</strong>
+            <span>Uplink-aware placement J(i, k) and live Goodput-to-Overhead (GOR) tracking.</span>
+          </div>
         </div>
-        <form id="new-job" aria-labelledby="new-title">
-          <h2 id="new-title">Run an ML experiment</h2>
-          <div class="input-options">
-            <label>Dataset <select id="dataset-source"><option value="mnist">MNIST digits</option><option value="csv">Upload a CSV</option></select></label>
-            <div id="custom-training" hidden>
-              <label>CSV dataset <input id="dataset-file" type="file" accept=".csv,text/csv"></label>
-              <label>Model <select id="custom-model"><option value="linear">Linear classifier</option><option value="mlp">Small neural network</option></select></label>
-              <p class="worker-details">UTF-8 CSV, up to 256 KiB. Use numeric features and a final column named <code>label</code>. Include at least 20 rows and two examples per class.</p>
-              <a href="/sample-classification.csv" download>Download example CSV</a>
-              <p class="worker-details">Assigned providers can read the dataset. Use public or approved data.</p>
-            </div>
+        <div class="provider-box">
+          <div>
+            <strong>Sharing a GPU?</strong>
+            <span class="worker-details">Download the provider app and connect with your coordinator URL and token.</span>
           </div>
-          <fieldset>
-            <legend>Learning rates</legend>
-            <div class="rates">
-              <label><input type="checkbox" value="0.0001" checked>0.0001</label>
-              <label><input type="checkbox" value="0.0003" checked>0.0003</label>
-              <label><input type="checkbox" value="0.001" checked>0.001</label>
-              <label><input type="checkbox" value="0.003" checked>0.003</label>
-              <label><input type="checkbox" value="0.01" checked>0.01</label>
-              <label><input type="checkbox" value="0.03" checked>0.03</label>
-            </div>
-          </fieldset>
-          <label class="epochs" for="epochs">Epochs per trial
-            <select id="epochs"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
-          </label>
-          <div class="submit-row"><span id="quote"></span><button id="submit" type="submit">Queue experiment</button></div>
-          <p id="form-message" role="status" aria-live="polite" hidden></p>
-        </form>
-        <form id="new-render" aria-labelledby="render-title" hidden>
-          <h2 id="render-title">Render a Blender animation</h2>
-          <div class="input-options">
-            <label>Scene <select id="scene-source"><option value="bundled">GPU turntable</option><option value="upload">Upload a Blender file</option></select></label>
-            <div id="custom-render" hidden>
-              <label>Blender scene <input id="scene-file" type="file" accept=".blend"></label>
-              <p class="worker-details">Pack assets, include a camera, and save as an uncompressed .blend up to 2 MiB. This service needs an opted-in Linux container worker. Assigned providers can read the scene.</p>
-            </div>
+          <div class="provider-downloads">
+            <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Windows-x64.exe">Windows x64 (.exe)</a>
+            <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Linux-x64">Linux x64 (binary)</a>
           </div>
-          <fieldset>
-            <legend>Frame range</legend>
-            <p class="worker-details" id="frame-help">Choose up to 24 consecutive frames from the 60-frame turntable.</p>
-            <div class="frame-range">
-              <label for="first-frame">First frame<input id="first-frame" type="number" min="1" max="60" value="1" required aria-describedby="frame-help"></label>
-              <label for="last-frame">Last frame<input id="last-frame" type="number" min="1" max="60" value="12" required aria-describedby="frame-help"></label>
-            </div>
-          </fieldset>
-          <div class="submit-row"><span id="render-quote"></span><button id="render-submit" type="submit">Queue render</button></div>
-          <p id="render-message" role="status" aria-live="polite" hidden></p>
-        </form>
+        </div>
+      </div>
+
+      <form id="login-form" class="panel auth-card" aria-labelledby="login-title">
+        <div class="auth-card-head">
+          <h2 id="login-title">Sign in to workspace</h2>
+          <p class="worker-details">Use your configured campus renter credentials.</p>
+        </div>
+        <div class="field-group">
+          <label for="login-username">Username</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" placeholder="e.g. student" required>
+        </div>
+        <div class="field-group">
+          <label for="login-password">Password</label>
+          <div class="password-wrap">
+            <input id="login-password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required>
+            <button type="button" id="toggle-password" class="ghost-btn small" aria-label="Show password">Show</button>
+          </div>
+        </div>
+        <p id="login-error" class="alert-banner" role="alert" hidden></p>
+        <button id="login-submit" type="submit" class="primary-btn full">Sign in to GPU Workspace</button>
+      </form>
+    </section>
+
+    <div id="workspace" hidden>
+      <div class="heading">
+        <div>
+          <h1>GPU workspace</h1>
+          <p>Submit jobs, monitor live worker telemetry, and download completed outputs.</p>
+        </div>
+        <div class="balance-card">
+          <strong id="balance">—</strong>
+          <span>test credits available</span>
+        </div>
+      </div>
+
+      <p id="connection" class="alert-banner" role="status" aria-live="polite" hidden></p>
+
+      <section class="metrics-bar" aria-label="Your live task activity">
+        <div class="metric-card"><span>Queued tasks</span><strong id="task-queued">—</strong></div>
+        <div class="metric-card"><span>Running now</span><strong id="task-running">—</strong></div>
+        <div class="metric-card"><span>Completed</span><strong id="task-complete">—</strong></div>
+        <div class="metric-card"><span>Retried / recovered</span><strong id="task-retried">—</strong></div>
       </section>
-      <section class="panel" aria-labelledby="pool-title">
-        <h2 id="pool-title">GPU pool <span id="online"></span></h2>
-        <div id="workers"><p class="empty">No workers connected yet.</p></div>
-        <div class="credit-summary"><span id="reserved">—</span><span id="spent">—</span></div>
+
+      <section class="metrics-bar" aria-label="Runtime and security metrics">
+        <div class="metric-card accent-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong></div>
+        <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong></div>
+        <div class="metric-card"><span>RATS attested workers</span><strong id="metric-attested">—</strong></div>
+        <div class="metric-card"><span>Credit ledger</span><strong id="metric-ledger">—</strong></div>
+      </section>
+
+      <div class="layout">
+        <section class="panel" aria-label="Submit a GPU job">
+          <div class="services" role="group" aria-label="GPU service">
+            <button type="button" id="select-training" aria-pressed="true" aria-controls="new-job">Train a model</button>
+            <button type="button" id="select-blender" aria-pressed="false" aria-controls="new-render">Blender render</button>
+          </div>
+
+          <form id="new-job" aria-labelledby="new-title">
+            <h2 id="new-title">Run an ML experiment</h2>
+            <div class="input-options">
+              <label for="dataset-source">Dataset
+                <select id="dataset-source"><option value="mnist">MNIST digits (built-in)</option><option value="csv">Upload a custom CSV</option></select>
+              </label>
+              <div id="custom-training" class="upload-box" hidden>
+                <label for="dataset-file">CSV dataset <input id="dataset-file" type="file" accept=".csv,text/csv"></label>
+                <label for="custom-model">Model architecture
+                  <select id="custom-model"><option value="linear">Linear classifier</option><option value="mlp">Small neural network (MLP)</option></select>
+                </label>
+                <p class="worker-details">UTF-8 CSV up to 256 KiB with numeric features and a final <code>label</code> column (min 20 rows, 2+ samples per class).</p>
+                <a class="portal-link" href="/sample-classification.csv" download>Download example CSV</a>
+              </div>
+            </div>
+            <fieldset>
+              <legend>Learning rates</legend>
+              <div class="rates">
+                <label><input type="checkbox" value="0.0001" checked>0.0001</label>
+                <label><input type="checkbox" value="0.0003" checked>0.0003</label>
+                <label><input type="checkbox" value="0.001" checked>0.001</label>
+                <label><input type="checkbox" value="0.003" checked>0.003</label>
+                <label><input type="checkbox" value="0.01" checked>0.01</label>
+                <label><input type="checkbox" value="0.03" checked>0.03</label>
+              </div>
+            </fieldset>
+            <label class="epochs" for="epochs">Epochs per trial
+              <select id="epochs"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
+            </label>
+            <div class="submit-row"><span id="quote"></span><button id="submit" type="submit" class="primary-btn">Queue experiment</button></div>
+            <p id="form-message" role="status" aria-live="polite" hidden></p>
+          </form>
+
+          <form id="new-render" aria-labelledby="render-title" hidden>
+            <h2 id="render-title">Render a Blender animation</h2>
+            <div class="input-options">
+              <label for="scene-source">Scene source
+                <select id="scene-source"><option value="bundled">GPU turntable (built-in)</option><option value="upload">Upload a .blend scene</option></select>
+              </label>
+              <div id="custom-render" class="upload-box" hidden>
+                <label for="scene-file">Blender scene <input id="scene-file" type="file" accept=".blend"></label>
+                <p class="worker-details">Uncompressed .blend up to 2 MiB with packed assets and an active camera. Runs on opted-in Linux container workers.</p>
+              </div>
+            </div>
+            <fieldset>
+              <legend>Frame range</legend>
+              <p class="worker-details" id="frame-help">Choose up to 24 consecutive frames from the 60-frame turntable.</p>
+              <div class="frame-range">
+                <label for="first-frame">First frame<input id="first-frame" type="number" min="1" max="60" value="1" required aria-describedby="frame-help"></label>
+                <label for="last-frame">Last frame<input id="last-frame" type="number" min="1" max="60" value="12" required aria-describedby="frame-help"></label>
+              </div>
+            </fieldset>
+            <div class="submit-row"><span id="render-quote"></span><button id="render-submit" type="submit" class="primary-btn">Queue render</button></div>
+            <p id="render-message" role="status" aria-live="polite" hidden></p>
+          </form>
+        </section>
+
+        <section class="panel" aria-labelledby="pool-title">
+          <div class="panel-head">
+            <h2 id="pool-title">GPU pool</h2>
+            <span id="online" class="online-pill">0 online</span>
+          </div>
+          <div id="workers"><p class="empty">No workers connected yet.</p></div>
+          <div class="credit-summary"><span id="reserved">—</span><span id="spent">—</span></div>
+        </section>
+      </div>
+
+      <section class="history" aria-labelledby="history-title">
+        <div class="section-head">
+          <h2 id="history-title">Job monitor</h2>
+        </div>
+        <div id="jobs"><p class="empty">Queued jobs and results will appear here.</p></div>
+      </section>
+
+      <section class="history" aria-labelledby="security-title">
+        <div class="section-head">
+          <h2 id="security-title">Security &amp; RATS attestation log</h2>
+        </div>
+        <div class="panel" id="security-events" aria-live="polite"><p class="empty">No security events recorded yet.</p></div>
       </section>
     </div>
-    <section class="history" aria-labelledby="history-title">
-      <h2 id="history-title">Job monitor</h2>
-      <div id="jobs"><p class="empty">Queued jobs and results will appear here.</p></div>
-    </section>
-    <section class="history" aria-labelledby="security-title">
-      <h2 id="security-title">Security &amp; RATS attestation log</h2>
-      <div class="panel" id="security-events" aria-live="polite"><p class="empty">No security events recorded yet.</p></div>
-    </section>
   </main>
 </body>
 </html>

@@ -1,4 +1,5 @@
 """Security, RATS-inspired attestation (RFC 9334), and rate-limiting for InterCompute."""
+import base64
 import hashlib
 import hmac
 import json
@@ -230,3 +231,42 @@ def log_security_event_deduped(
         return False
     log_security_event(db, event_type, actor_s, detail_s, severity=severity, now=ts, max_rows=max_rows)
     return True
+
+
+SESSION_TTL_SECONDS = 43200
+
+
+def sign_session_cookie(secret, username, ttl=SESSION_TTL_SECONDS, now=None):
+    """Create an HMAC-SHA256 signed session token for browser cookie authentication."""
+    ts = int(time.time() if now is None else now)
+    payload = json.dumps({"u": username, "exp": ts + ttl}, separators=(",", ":")).encode()
+    encoded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+    key = secret if isinstance(secret, bytes) else str(secret).encode()
+    sig = hmac.new(key, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{encoded}.{sig}"
+
+
+def verify_session_cookie(secret, token, valid_users, now=None):
+    """Verify a signed session token; returns username if valid and unexpired, else None."""
+    if not isinstance(token, str) or "." not in token:
+        return None
+    encoded, supplied_sig = token.rsplit(".", 1)
+    if not encoded or not supplied_sig:
+        return None
+    key = secret if isinstance(secret, bytes) else str(secret).encode()
+    expected_sig = hmac.new(key, encoded.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        return None
+    try:
+        padded = encoded + "=" * (-len(encoded) % 4)
+        data = json.loads(base64.urlsafe_b64decode(padded))
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    username = data.get("u")
+    exp = data.get("exp")
+    ts = time.time() if now is None else now
+    if not isinstance(username, str) or username not in valid_users or type(exp) is not int or exp < ts:
+        return None
+    return username

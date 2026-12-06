@@ -5,12 +5,14 @@ import hmac
 import io
 import json
 import os
+import secrets
 import sqlite3
 import struct
 import time
 import uuid
 import zipfile
 from contextlib import contextmanager
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -141,6 +143,15 @@ class Handler(BaseHTTPRequestHandler):
             self.server.workload_digests = security.expected_workload_digests()
         return self.server.workload_digests
 
+    def _session_secret(self):
+        if not hasattr(self.server, "session_secret"):
+            self.server.session_secret = secrets.token_bytes(32)
+        return self.server.session_secret
+
+    def _session_cookie_flags(self):
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        return "; HttpOnly; SameSite=Lax; Path=/" + ("; Secure" if proto == "https" else "")
+
     def _audit(self, event_type, actor, detail, severity="warn"):
         try:
             with transaction() as db:
@@ -152,6 +163,18 @@ class Handler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0]
         if self._limiter().is_blocked(client_ip):
             raise ApiError(429, "Too many failed authentication attempts")
+        cookie_header = self.headers.get("Cookie", "")
+        if cookie_header:
+            jar = SimpleCookie()
+            try:
+                jar.load(cookie_header)
+            except Exception:
+                jar = SimpleCookie()
+            morsel = jar.get("intercompute_session")
+            if morsel is not None:
+                user = security.verify_session_cookie(self._session_secret(), morsel.value, self.server.renters)
+                if user is not None:
+                    return user
         supplied = self.headers.get("Authorization", "").encode()
         for name, password in self.server.renters.items():
             expected = base64.b64encode(f"{name}:{password}".encode())
@@ -161,6 +184,34 @@ class Handler(BaseHTTPRequestHandler):
             self._limiter().record_and_check(client_ip)
             self._audit("auth_failed", client_ip, "Invalid renter credentials")
         raise ApiError(401, "Sign in with a configured renter account")
+
+    def login_renter(self):
+        if self.headers.get_content_type() != "application/json":
+            raise ApiError(415, "Use application/json")
+        client_ip = self.client_address[0]
+        if self._limiter().is_blocked(client_ip):
+            raise ApiError(429, "Too many failed authentication attempts")
+        data = self.body(2048)
+        username = data.get("username")
+        password = data.get("password")
+        if not isinstance(username, str) or not isinstance(password, str) or not username or not password:
+            raise ApiError(400, "Enter your username and password")
+        matched = None
+        for name, secret in self.server.renters.items():
+            if hmac.compare_digest(username.encode(), name.encode()) and hmac.compare_digest(password.encode(), secret.encode()):
+                matched = name
+                break
+        if matched is None:
+            self._limiter().record_and_check(client_ip)
+            self._audit("auth_failed", client_ip, f"Invalid login for {username[:32]}")
+            raise ApiError(401, "Invalid username or password")
+        token = security.sign_session_cookie(self._session_secret(), matched)
+        cookie = f"intercompute_session={token}; Max-Age={security.SESSION_TTL_SECONDS}{self._session_cookie_flags()}"
+        return self.respond(200, {"ok": True, "user": matched}, headers={"Set-Cookie": cookie})
+
+    def logout_renter(self):
+        cookie = f"intercompute_session=; Max-Age=0{self._session_cookie_flags()}"
+        return self.respond(200, {"ok": True}, headers={"Set-Cookie": cookie})
 
     def worker(self):
         client_ip = self.client_address[0]
@@ -213,9 +264,11 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body(maximum)
                 result = self.worker_action(path, worker, data)
             else:
-                owner = self.renter()
                 assets = {
                     "/": ("index.html", "text/html; charset=utf-8"),
+                    "/dashboard": ("index.html", "text/html; charset=utf-8"),
+                    "/home": ("home.html", "text/html; charset=utf-8"),
+                    "/offline.html": ("offline.html", "text/html; charset=utf-8"),
                     "/sample-classification.csv": ("sample-classification.csv", "text/csv; charset=utf-8"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -223,6 +276,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self.command == "GET" and path in assets:
                     name, mime = assets[path]
                     return self.respond(200, (ROOT / "web" / name).read_bytes(), mime)
+                if self.command == "POST" and path == "/api/login":
+                    return self.login_renter()
+                if self.command == "POST" and path == "/api/logout":
+                    return self.logout_renter()
+                owner = self.renter()
                 if self.command == "GET" and path.startswith("/api/models/"):
                     return self.model_download(path.removeprefix("/api/models/"), owner)
                 if self.command == "GET" and path.startswith("/api/frames/"):
@@ -257,7 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(404, "Unknown endpoint")
             self.respond(200, result)
         except ApiError as error:
-            headers = {"WWW-Authenticate": 'Basic realm="InterCompute"'} if error.status == 401 else {}
+            send_basic_challenge = error.status == 401 and self.headers.get("X-InterCompute-UI") != "1"
+            headers = {"WWW-Authenticate": 'Basic realm="InterCompute"'} if send_basic_challenge else {}
             self.respond(error.status, {"error": error.message}, headers=headers)
 
     def create_job(self, data, owner):
