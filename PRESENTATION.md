@@ -2,8 +2,8 @@
 
 ## 1. Project Overview
 **InterCompute** is a campus volunteer GPU compute platform that pools idle student/laptop GPUs to run two real workloads:
-1. **ML Parameter Sweeps** (PyTorch MNIST digit classifier across selectable learning rates & epochs, with epoch-level checkpoint resume).
-2. **Blender 3D Rendering** (Blender 4.5.3 Cycles CUDA GPU turntable, frame-level distribution, live PNG previews, and ZIP export).
+1. **ML Parameter Sweeps** (PyTorch MNIST digit classifier and custom CSV linear/MLP classifiers across selectable learning rates & epochs, with epoch-level checkpoint resume and live SVG comparison charts).
+2. **Blender 3D Rendering** (Blender 4.5.3 Cycles CUDA GPU turntable and opted-in `.blend` scene uploads, frame-level distribution, interactive turntable player, modal preview, and ZIP export).
 
 It connects directly to our team's IEEE research paper (*GhostInTheMachine: Upload-Aware Risk-Adjusted DAG Scheduling and Incremental State-Delta Recovery for Heterogeneous Volunteer Compute Networks*) by implementing:
 - **RATS-inspired Attestation Gate (IETF RFC 9334)** in `security.py`
@@ -16,7 +16,7 @@ It connects directly to our team's IEEE research paper (*GhostInTheMachine: Uplo
 
 ```mermaid
 flowchart LR
-    U[Student Renter Browser] -->|Basic Auth + HTTPS/HTTP| S[Coordinator: server.py]
+    U[Student Renter Browser] -->|Session Cookie / Basic Auth + HTTPS/HTTP| S[Coordinator: server.py]
     S --> DB[(SQLite WAL: jobs, trials, credits, workers, security_events)]
     S --> SEC[security.py: RATS Verifier & Rate Limiter]
     S --> SCH[scheduler.py: J i,k Scorer & GOR]
@@ -39,7 +39,7 @@ flowchart LR
 | **3** | **Risk-Adjusted Scheduler & Recovery** | `scheduler.py`, `server.py`, `tests/test_recovery.py`, `tests/test_scheduler_and_checkpoint.py` | Upload-aware risk-adjusted placement cost $J(i, k)$ factoring uplink Mbps, payload size, and worker churn rate; 20s lease heartbeats, 3-attempt retries, `recovery_seconds` measurement, and live **Goodput-to-Overhead Ratio (GOR)** tracking. |
 | **4** | **ML Compute & Checkpointing** | `train.py`, `worker.py`, `Dockerfile` | Fixed deterministic MNIST CNN sweep (6 preset learning rates, 1–5 epochs) + `--checkpoint-dir` / `--resume` per-epoch state saving and coordinator upload so interrupted ML trials resume from the last saved epoch. |
 | **5** | **Blender & Worker Runtime** | `render_blender.py`, `worker.py`, `Dockerfile.blender` | Procedural 60-frame GPU turntable in Blender 4.5.3 Cycles CUDA, up to 24 frames per job, individual PNG frame endpoints, ZIP archive export, and graceful `SIGINT`/`SIGTERM` GPU release (`Owner reclaimed GPU`). |
-| **6** | **Telemetry Frontend & Integration Verification** | `web/index.html`, `web/app.js`, `web/style.css`, `tests/test_recovery.py` | Zero-dependency control plane with serialized DOM diffing (`previousWorkers`/`previousSecurity`/`previousJobs`), `textContent`-only XSS safety, live GOR/recovery/RATS telemetry, interactive job cancellation, frame previews, ZIP export, and end-to-end failover/isolation integration tests (23 total suite tests). |
+| **6** | **Telemetry Frontend & Integration Verification** | `web/index.html`, `web/app.js`, `web/style.css`, `provider_web/*`, `tests/` | Zero-dependency control plane with live SVG sweep charts, interactive Blender turntable player, GOR/recovery/RATS/$J(i,k)$ telemetry, local Provider Dashboard (`provider.py`), job filtering, frame modal, ZIP export, and end-to-end failover/isolation integration tests (36 total suite tests). |
 
 ---
 
@@ -51,6 +51,7 @@ Run the full automated suite before presenting:
 python3 -m unittest discover -s tests -v
 ```
 
-- `tests/test_recovery.py` (4 tests): lease expiry retry & single credit settlement, deadline credit release, Blender capability matching & PNG/ZIP validation, multi-renter isolation & cancellation refunds.
-- `tests/test_security.py` (3 tests): RATS attestation verification & audit logging, rejection of unattested/forged/tampered/replayed claims (`403`), auth failure rate limiting (`429`).
-- `tests/test_scheduler_and_checkpoint.py` (2 tests): $J(i, k)$ placement preference for low-churn/fast-uplink workers, ML epoch checkpoint upload & resume after lease expiration.
+- `tests/test_recovery.py`: lease expiry retry & single credit settlement, deadline credit release, Blender capability matching & PNG/ZIP validation, custom CSV training & model export, multi-renter isolation & cancellation refunds.
+- `tests/test_security.py`: RATS attestation verification & audit logging, rejection of unattested/forged/tampered/replayed claims (`403`), auth failure rate limiting (`429`), session cookie login/logout, `/api/health`, and persistent session secrets.
+- `tests/test_scheduler_and_checkpoint.py`: $J(i, k)$ placement preference and persistence, ML epoch checkpoint upload & resume after lease expiration, and GOR/cluster metrics calculation.
+- `tests/test_provider_auto.py`: Provider auto-detection across CUDA PyTorch, native Blender, Docker Blender, and live telemetry parsing.

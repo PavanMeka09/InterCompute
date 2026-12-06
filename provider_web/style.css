@@ -8,6 +8,8 @@
   --accent:#a78bfa;
   --mint:#34d399;
   --mint-bg:rgba(52,211,153,.12);
+  --warn:#fbbf24;
+  --warn-bg:rgba(251,191,36,.12);
 }
 *{box-sizing:border-box}
 body{
@@ -17,26 +19,46 @@ body{
   font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
   min-height:100vh;
 }
-main{max-width:1080px;margin:auto;padding:clamp(16px,4vw,40px)}
+main{max-width:1100px;margin:auto;padding:clamp(16px,4vw,36px)}
 header{display:flex;justify-content:space-between;align-items:start;flex-wrap:wrap;gap:12px;margin-bottom:20px}
+.eyebrow{
+  display:inline-block;font-size:11.5px;font-weight:650;letter-spacing:.06em;text-transform:uppercase;
+  color:var(--accent);background:rgba(167,139,250,.12);border:1px solid rgba(167,139,250,.28);
+  padding:3px 9px;border-radius:999px;margin-bottom:8px;
+}
 h1,h2,p{margin:0}
-h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.04em}
+h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.04em;line-height:1.1;margin-bottom:4px}
 h2{font-size:17px;margin-bottom:12px}
 p,span,time{color:var(--quiet)}
+.header-badges{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mode-pill{
+  border:1px solid var(--border);background:rgba(255,255,255,.04);
+  border-radius:999px;padding:6px 12px;color:var(--ink);font-size:12.5px;font-weight:600;
+}
 .status{
   border:1px solid rgba(52,211,153,.35);background:var(--mint-bg);
   border-radius:999px;padding:6px 13px;color:var(--mint);font-size:13px;
 }
+.status.warn{border-color:rgba(251,191,36,.45);background:var(--warn-bg);color:var(--warn)}
+.status.idle{border-color:var(--border);background:rgba(255,255,255,.04);color:var(--quiet)}
+.alert-banner{
+  margin:0 0 16px;padding:10px 14px;border:1px solid rgba(251,191,36,.45);
+  border-radius:10px;background:var(--warn-bg);color:var(--warn);font-size:13.5px;
+}
 .metrics,.columns{display:grid;gap:12px}
-.metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:16px}
-.metrics article,.panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:15px;min-width:0}
+.metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:12px}
+.session-metrics{margin-bottom:16px}
+.metrics article,.panel{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:14px 16px;min-width:0}
 .metrics span{font-size:12px;display:block;margin-bottom:4px}
-.metrics strong{display:block;font-size:18px;overflow-wrap:anywhere}
+.metrics strong{display:block;font-size:18px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.sub-stat{display:block;font-size:12px;color:var(--quiet);margin-top:3px;font-variant-numeric:tabular-nums}
 .columns{grid-template-columns:1fr 1.25fr}
 .panel{padding:20px}
 label{display:grid;gap:5px;margin-bottom:12px;font-size:13.5px;font-weight:600}
+.checkbox-row{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:500;color:var(--ink);cursor:pointer}
+.checkbox-row input{width:auto;accent-color:var(--accent)}
 .hint{font-weight:400;font-size:12px;color:var(--quiet)}
-.hint-warn{color:#fbbf24;font-size:13px;margin:6px 0 0}
+.hint-warn{color:var(--warn);font-size:13px;margin:6px 0 0}
 input,button{font:inherit}
 input{
   width:100%;background:var(--bg);border:1px solid var(--border);color:var(--ink);
@@ -56,13 +78,18 @@ button.primary{background:linear-gradient(135deg,#a78bfa,#7c3aed);color:#fff}
 button:disabled{opacity:.5;cursor:not-allowed}
 #stop{background:transparent;color:var(--ink);border-color:var(--border)}
 .actions{display:flex;gap:8px;margin-top:14px}
-#feedback{color:#fbbf24;margin-top:10px;font-size:13px}
-#completed{margin:4px 0 16px;font-size:13.5px}
-#activity{list-style:none;margin:0;padding:0;max-height:320px;overflow:auto}
+#feedback{color:var(--warn);margin-top:10px;font-size:13px}
+.task-card{
+  background:rgba(255,255,255,.025);border:1px solid var(--border);border-radius:10px;
+  padding:11px 13px;margin-bottom:16px;
+}
+#task{color:var(--ink);font-weight:600;font-size:14px}
+#completed{margin:4px 0 0;font-size:13px}
+#activity{list-style:none;margin:0;padding:0;max-height:300px;overflow:auto}
 li{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere;font-size:13px}
 time{margin-right:8px;font-size:.82em}
 [hidden]{display:none!important}
-@media(max-width:650px){
+@media(max-width:780px){
   .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
   .columns{grid-template-columns:1fr}
 }

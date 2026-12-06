@@ -75,8 +75,19 @@ class SchedulerAndCheckpointTest(unittest.TestCase):
         state = self.req("/api/state")
         self.assertTrue(state["ledgerBalanced"])
         self.assertGreater(state["metrics"]["gor"], 0.0)
+        self.assertEqual(state["metrics"]["checkpointsSaved"], 1)
+        self.assertEqual(state["metrics"]["resumedCount"], 1)
+        self.assertIsNotNone(state["metrics"]["meanPlacementCost"])
         self.assertEqual(state["jobs"][0]["trials"][0]["resumed_from_epoch"], 3)
+        self.assertIsNotNone(state["jobs"][0]["trials"][0]["placement_cost"])
         self.assertEqual(state["jobs"][0]["trials"][0]["status"], "complete")
+        self.assertEqual(state["workers"][1]["completedCount"], 1)
+
+    def test_compute_metrics_returns_none_gor_when_idle(self):
+        with server.transaction() as db:
+            metrics = scheduler.compute_metrics(db)
+            self.assertIsNone(metrics["gor"])
+            self.assertEqual(metrics["totalCompleted"], 0)
 
     def test_select_trial_empty_services_returns_none(self):
         with server.transaction() as db:

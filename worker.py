@@ -53,7 +53,9 @@ class Client:
         with urllib.request.urlopen(request, timeout=4) as response:
             return json.load(response)
 
-    def post(self, action, payload):
+    def post(self, action, payload, timeout=None):
+        if timeout is None:
+            timeout = 45 if action in ("checkpoint", "finish", "input") else 6
         body = json.dumps(payload).encode()
         request = urllib.request.Request(
             f"{self.url}/api/worker/{action}", data=body,
@@ -61,13 +63,21 @@ class Client:
         )
         started = time.monotonic()
         try:
-            with urllib.request.urlopen(request, timeout=4) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
             if error.code == 409:
                 raise AssignmentLost() from error
             if 400 <= error.code < 500:
-                raise RuntimeError(f"Coordinator rejected {action}: HTTP {error.code}") from error
+                detail = ""
+                try:
+                    raw_err = error.read()
+                    parsed_err = json.loads(raw_err)
+                    if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                        detail = f": {parsed_err['error']}"
+                except Exception:
+                    pass
+                raise RuntimeError(f"Coordinator rejected {action} (HTTP {error.code}){detail}") from error
             raise
         if len(body) > 1024:
             elapsed = max(time.monotonic() - started, 1e-4)
@@ -200,6 +210,7 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                                     try:
                                         client.post("checkpoint", dict(assignment, epoch=event["epoch"], checkpoint_b64=encoded))
                                         last_uploaded_epoch = event["epoch"]
+                                        print(f"Checkpoint uploaded · epoch {event['epoch']}/{trial['epochs']}", flush=True)
                                     except AssignmentLost:
                                         raise
                                     except Exception as error:
@@ -246,7 +257,7 @@ def run_task(client, trial, assignment, name, image, blender, directory):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--url", default="http://127.0.0.1:8000")
+    parser.add_argument("--url", required=True, help="Public HTTPS coordinator origin (e.g. https://...)")
     parser.add_argument("--image", default="intercompute-trainer:local")
     parser.add_argument("--native", action="store_true", help="Run bundled workloads without container isolation")
     parser.add_argument("--blender", help="Path to Blender when using --native")
@@ -255,6 +266,10 @@ def main():
     parser.add_argument("--training-only", action="store_true", help="Offer only ML training")
     parser.add_argument("--render-only", action="store_true", help="Offer only the Blender service")
     args = parser.parse_args()
+    try:
+        args.url = security.validate_public_coordinator_url(args.url)
+    except ValueError as error:
+        parser.error(str(error))
     token = os.environ.get("INTERCOMPUTE_WORKER_TOKEN")
     if not token:
         parser.error("Set INTERCOMPUTE_WORKER_TOKEN")
@@ -321,7 +336,9 @@ def main():
                 continue
             is_frame = trial.get("kind") == "blender"
             label = f"frame {trial['frame']}" if is_frame else f"learning rate {trial['rate']}"
-            print(f"Running task {trial['id']} · {label}", flush=True)
+            cost_note = f" · J={trial['placement_cost']:.2f}" if trial.get("placement_cost") is not None else ""
+            resume_note = f" · resume ep {trial['checkpoint_epoch']}" if trial.get("checkpoint_epoch") else ""
+            print(f"Running task {trial['id']} · {label}{cost_note}{resume_note}", flush=True)
             task_image = args.blender_image if is_frame else image
             action, payload = execute(client, trial, task_image, blender)
             for attempt in range(3):
@@ -337,9 +354,15 @@ def main():
                 detail = f"Result uploaded in {payload['seconds']:.2f} s"
                 if "accuracy" in payload:
                     detail += f" · validation accuracy {payload['accuracy'] * 100:.2f}%"
+                if client.uplink_mbps is not None:
+                    detail += f" · uplink {client.uplink_mbps:.1f} Mbps"
                 print(detail, flush=True)
         except AssignmentLost:
             print("Assignment expired. Returning to the queue.", flush=True)
+        except RuntimeError as error:
+            connected = False
+            print(f"Worker auth/attestation error: {error}", file=sys.stderr, flush=True)
+            STOP.wait(5)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
             connected = False
             print(f"Coordinator unavailable: {error}", file=sys.stderr, flush=True)

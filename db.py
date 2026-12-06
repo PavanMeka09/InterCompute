@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS trials (
     attempts INTEGER NOT NULL DEFAULT 0, accuracy REAL, seconds REAL, gpu TEXT, error TEXT,
     frame INTEGER, interrupted_at REAL, recovery_seconds REAL,
     checkpoint_epoch INTEGER NOT NULL DEFAULT 0, checkpoint_data BLOB,
-    resumed_from_epoch INTEGER NOT NULL DEFAULT 0
+    resumed_from_epoch INTEGER NOT NULL DEFAULT 0,
+    placement_cost REAL
 );
 CREATE TABLE IF NOT EXISTS credits (
     trial INTEGER PRIMARY KEY REFERENCES trials(id), worker TEXT NOT NULL REFERENCES workers(id),
@@ -62,6 +63,7 @@ MIGRATIONS = (
     ("trials", "checkpoint_epoch", "INTEGER NOT NULL DEFAULT 0"),
     ("trials", "checkpoint_data", "BLOB"),
     ("trials", "resumed_from_epoch", "INTEGER NOT NULL DEFAULT 0"),
+    ("trials", "placement_cost", "REAL"),
 )
 
 

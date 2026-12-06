@@ -2,12 +2,14 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import secrets
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent
 WORKLOAD_FILES = ("train.py", "render_blender.py")
@@ -25,6 +27,49 @@ SECURITY_HEADERS = {
 
 _HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 _POS_INT_RE = re.compile(r"^[0-9]+$")
+
+
+def is_public_hostname(host):
+    """Return True only if host is a public domain name or globally routable IP address."""
+    if not isinstance(host, str) or not host:
+        return False
+    cleaned = host.strip().strip("[]").lower().rstrip(".")
+    if not cleaned or cleaned == "localhost" or cleaned.endswith(
+        (".localhost", ".local", ".internal", ".lan", ".home", ".arpa")
+    ):
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return "." in cleaned
+    return addr.is_global
+
+
+def validate_public_coordinator_url(raw):
+    """Validate and normalize a public HTTPS coordinator origin, rejecting HTTP and local/LAN hosts."""
+    msg = "Enter a public HTTPS coordinator URL (local network and HTTP URLs are disabled)."
+    if not isinstance(raw, str):
+        raise ValueError(msg)
+    cleaned = raw.strip()
+    try:
+        url = urlsplit(cleaned)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.path not in ("", "/")
+            or url.query
+            or url.fragment
+            or any(c.isspace() for c in cleaned)
+        ):
+            raise ValueError()
+        _ = url.port
+        if not is_public_hostname(url.hostname):
+            raise ValueError()
+        return f"https://{url.netloc}"
+    except ValueError:
+        raise ValueError(msg) from None
 
 
 def validate_hex_id(value, min_len=8, max_len=32):

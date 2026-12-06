@@ -186,6 +186,46 @@ class SecurityTest(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("Max-Age=0", resp.headers.get("Set-Cookie", ""))
 
+    def test_health_audit_flags_and_persistent_session_secret(self):
+        with urllib.request.urlopen(self.url + "/api/health", timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            health = json.load(resp)
+            self.assertTrue(health["ok"])
+            self.assertTrue(health["requireAttestation"])
+            self.assertTrue(health["ledgerBalanced"])
+
+        self.http.renters["other"] = "other-password"
+        student_state = self.req("/api/state")
+        other_state = self.req("/api/state", account="other:other-password")
+        self.assertTrue(student_state["isAuditViewer"])
+        self.assertTrue(student_state["requireAttestation"])
+        self.assertFalse(other_state["isAuditViewer"])
+        self.assertEqual(other_state["securityEvents"], [])
+
+        # Login before server restart, then verify cookie still works on a new server pointing to same DB
+        login_req = urllib.request.Request(
+            self.url + "/api/login",
+            data=json.dumps({"username": "student", "password": "test-password"}).encode(),
+            headers={"Content-Type": "application/json", "X-InterCompute-UI": "1"},
+        )
+        with urllib.request.urlopen(login_req, timeout=5) as resp:
+            cookie_pair = resp.headers.get("Set-Cookie", "").split(";", 1)[0]
+
+        http2 = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        http2.renters = {"student": "test-password"}
+        http2.tokens = {"laptop-a": "token-a"}
+        thread2 = threading.Thread(target=http2.serve_forever)
+        thread2.start()
+        self.addCleanup(thread2.join)
+        self.addCleanup(http2.server_close)
+        self.addCleanup(http2.shutdown)
+        url2 = f"http://127.0.0.1:{http2.server_port}"
+
+        authed_req = urllib.request.Request(url2 + "/api/state", headers={"Cookie": cookie_pair})
+        with urllib.request.urlopen(authed_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(json.load(resp)["user"], "student")
+
 
 class SecurityUnitTest(unittest.TestCase):
     def test_rate_limiter_pruning_and_window_reset(self):
@@ -296,6 +336,63 @@ class SecurityUnitTest(unittest.TestCase):
 
         for header in ("X-Content-Type-Options", "X-Frame-Options", "Referrer-Policy", "Content-Security-Policy"):
             self.assertIn(header, security.SECURITY_HEADERS)
+
+    def test_validate_public_coordinator_url_rejects_local_and_http(self):
+        self.assertEqual(
+            security.validate_public_coordinator_url("https://demo.trycloudflare.com/"),
+            "https://demo.trycloudflare.com",
+        )
+        self.assertEqual(
+            security.validate_public_coordinator_url("https://1.1.1.1:8443"),
+            "https://1.1.1.1:8443",
+        )
+        for bad in (
+            "http://example.com",
+            "http://127.0.0.1:8000",
+            "https://127.0.0.1:8000",
+            "https://localhost:8000",
+            "https://192.168.1.50:8000",
+            "https://10.0.0.5:8000",
+            "https://172.16.0.10:8000",
+            "https://mybox.local",
+            "https://internal-host",
+            "https://example.com/api",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                security.validate_public_coordinator_url(bad)
+
+    def test_public_only_mode_blocks_local_http_and_allows_forwarded_https(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original_db = server.DB
+            try:
+                server.DB = Path(directory) / "pub.sqlite"
+                with server.transaction() as db:
+                    db.executescript(server.SCHEMA)
+                http = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+                http.renters = {"student": "test-password"}
+                http.tokens = {"laptop-a": "token-a"}
+                http.public_only = True
+                thread = threading.Thread(target=http.serve_forever)
+                thread.start()
+                try:
+                    base = f"http://127.0.0.1:{http.server_port}"
+                    with urllib.request.urlopen(base + "/api/health", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                    with self.assertRaises(urllib.error.HTTPError) as local_err:
+                        urllib.request.urlopen(base + "/", timeout=5)
+                    self.assertEqual(local_err.exception.code, 403)
+                    req = urllib.request.Request(
+                        base + "/",
+                        headers={"Host": "demo.trycloudflare.com", "X-Forwarded-Proto": "https"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                finally:
+                    http.shutdown()
+                    http.server_close()
+                    thread.join()
+            finally:
+                server.DB = original_db
 
 
 if __name__ == "__main__":

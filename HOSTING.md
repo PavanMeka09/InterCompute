@@ -66,5 +66,5 @@ provider binary with `--prepare-ml` once, then run it from the same environment.
 With an installed Blender executable, the worker can offer both services.
 
 The GitHub Actions provider workflow builds both binaries and runs their
-`--help` smoke checks. The portal links to the versioned `provider-v0.3.0`
+`--help` smoke checks. The portal links to the versioned `provider-v0.4.0`
 release. Update the asset links when publishing a new provider version.

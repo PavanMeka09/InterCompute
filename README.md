@@ -14,7 +14,7 @@ export INTERCOMPUTE_WORKERS="{\"laptop-a\":\"$WORKER_A\",\"laptop-b\":\"$WORKER_
 python server.py
 ```
 
-Open http://127.0.0.1:8000 and sign in as `student` with the configured password (or configure `INTERCOMPUTE_RENTERS` for multiple isolated renter accounts). For the classroom demo, use a private lab network and set `INTERCOMPUTE_BIND=0.0.0.0` on the coordinator. Give each laptop its own token in `INTERCOMPUTE_WORKERS` and set its worker URL to the coordinator's LAN address. To enforce the RATS-inspired challenge/evidence attestation gate (`security.py`), set `INTERCOMPUTE_REQUIRE_ATTESTATION=1` on the coordinator. The pilot serves HTTP by default; keep it on a trusted network or put it behind an HTTPS reverse proxy.
+Open your coordinator's public HTTPS origin and sign in as `student` with the configured password (or configure `INTERCOMPUTE_RENTERS` for multiple isolated renter accounts). By default (`public_only=True`), the coordinator binds loopback (`127.0.0.1`) behind a public HTTPS reverse proxy or tunnel and rejects direct local/LAN HTTP traffic; workers (`worker.py` and `provider.py`) enforce public `https://` coordinator URLs only. To enforce the RATS-inspired challenge/evidence attestation gate (`security.py`), set `INTERCOMPUTE_REQUIRE_ATTESTATION=1` on the coordinator.
 
 ## Start a container worker
 
@@ -76,7 +76,7 @@ INTERCOMPUTE_WORKER_TOKEN="$WORKER_A" python worker.py --render-only \
   --blender-image intercompute-blender:local --url http://127.0.0.1:8000
 ```
 
-Omit `--render-only` to offer both services from a container worker. Both images must then be built locally. The catalog currently renders the built-in scene. Arbitrary scene uploads require a separate asset and isolation design.
+Omit `--render-only` to offer both services from a container worker. Both images must then be built locally. Arbitrary `.blend` uploads (uncompressed, up to 2 MiB with packed assets and an active camera) are supported on opted-in Linux container workers started with `--allow-scene-uploads`; custom CSV classification uploads (up to 256 KiB) are supported on ML workers.
 
 ## Semester presentation
 

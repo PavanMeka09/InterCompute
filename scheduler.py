@@ -73,9 +73,10 @@ def select_trial(db, worker_id, services):
 
 
 def compute_metrics(db):
-    """Compute Goodput-to-Overhead Ratio (GOR), recovery latency, and completion count."""
+    """Compute Goodput-to-Overhead Ratio (GOR), recovery latency, and cluster stats."""
     rows = db.execute(
-        "SELECT status, attempts, seconds, recovery_seconds FROM trials "
+        "SELECT status, attempts, seconds, recovery_seconds, checkpoint_epoch, "
+        "resumed_from_epoch, placement_cost FROM trials "
         "WHERE status IN ('complete', 'failed', 'cancelled', 'expired', 'running', 'queued')"
     ).fetchall()
     completed = [r for r in rows if r["status"] == "complete"]
@@ -86,12 +87,35 @@ def compute_metrics(db):
     )
     overhead = wasted_attempts * 2.0
     total_work = goodput + overhead
-    gor = round((goodput / total_work) * 100.0, 2) if total_work > 0 else 100.0
+    gor = round((goodput / total_work) * 100.0, 2) if total_work > 0 else None
     recoveries = [r["recovery_seconds"] for r in rows if r["recovery_seconds"] is not None]
     mean_recovery = round(sum(recoveries) / len(recoveries), 2) if recoveries else None
+    runtimes = [r["seconds"] for r in completed if r["seconds"] is not None]
+    avg_task_seconds = round(sum(runtimes) / len(runtimes), 2) if runtimes else None
+    costs = [r["placement_cost"] for r in rows if r["placement_cost"] is not None]
+    mean_cost = round(sum(costs) / len(costs), 2) if costs else None
+    checkpoints_saved = sum(
+        1 for r in rows if (r["checkpoint_epoch"] or 0) > 0 or (r["resumed_from_epoch"] or 0) > 0
+    )
+    resumed_count = sum(1 for r in rows if (r["resumed_from_epoch"] or 0) > 0)
+    uplink_rows = db.execute("SELECT uplink_mbps FROM workers WHERE uplink_mbps IS NOT NULL").fetchall()
+    avg_uplink = (
+        round(sum(float(r["uplink_mbps"]) for r in uplink_rows) / len(uplink_rows), 1)
+        if uplink_rows else None
+    )
     return {
         "gor": gor,
         "meanRecoverySeconds": mean_recovery,
         "recoveredCount": len(recoveries),
         "totalCompleted": len(completed),
+        "totalFailed": sum(1 for r in rows if r["status"] == "failed"),
+        "totalCancelled": sum(1 for r in rows if r["status"] == "cancelled"),
+        "totalExpired": sum(1 for r in rows if r["status"] == "expired"),
+        "totalActive": sum(1 for r in rows if r["status"] in ("queued", "running")),
+        "totalComputeSeconds": round(goodput, 1),
+        "avgTaskSeconds": avg_task_seconds,
+        "checkpointsSaved": checkpoints_saved,
+        "resumedCount": resumed_count,
+        "meanPlacementCost": mean_cost,
+        "avgUplinkMbps": avg_uplink,
     }

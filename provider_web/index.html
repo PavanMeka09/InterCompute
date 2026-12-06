@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>InterCompute Provider</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -11,25 +12,38 @@
 <main>
   <header>
     <div>
+      <div class="eyebrow">InterCompute Provider Node</div>
       <h1>Provider dashboard</h1>
-      <p>Automatically shares every GPU runtime detected on this laptop.</p>
+      <p>Live GPU telemetry, RATS attestation status, and coordinator session metrics.</p>
     </div>
-    <strong id="status" class="status">Connecting to local app</strong>
+    <div class="header-badges">
+      <span id="mode-pill" class="mode-pill" hidden>—</span>
+      <strong id="status" class="status">Connecting to local app</strong>
+    </div>
   </header>
 
+  <p id="error-banner" class="alert-banner" role="alert" hidden></p>
+
   <section class="metrics" aria-label="GPU telemetry">
-    <article><span>GPU</span><strong id="gpu">—</strong></article>
-    <article><span>Utilization</span><strong id="usage">—</strong></article>
-    <article><span>Memory</span><strong id="memory">—</strong></article>
-    <article><span>Temperature</span><strong id="temp">—</strong></article>
+    <article><span>GPU</span><strong id="gpu">—</strong><small id="gpu-power" class="sub-stat">—</small></article>
+    <article><span>Utilization</span><strong id="usage">—</strong><small id="gpu-clock" class="sub-stat">—</small></article>
+    <article><span>Memory (VRAM)</span><strong id="memory">—</strong><small id="memory-pct" class="sub-stat">—</small></article>
+    <article><span>Temperature</span><strong id="temp">—</strong><small id="uplink-stat" class="sub-stat">Uplink —</small></article>
+  </section>
+
+  <section class="metrics session-metrics" aria-label="Session performance statistics">
+    <article><span>Session uptime</span><strong id="uptime">00:00:00</strong><small id="claims-stat" class="sub-stat">0 claims</small></article>
+    <article><span>Tasks completed</span><strong id="completed-stat">0</strong><small id="failed-stat" class="sub-stat">0 failed / released</small></article>
+    <article><span>Compute delivered</span><strong id="compute-total">0.0 s</strong><small id="compute-avg" class="sub-stat">Avg —</small></article>
+    <article><span>Scheduler J(i,k) · Ckpts</span><strong id="placement-cost">—</strong><small id="ckpt-stat" class="sub-stat">0 checkpoints</small></article>
   </section>
 
   <div class="columns">
     <section class="panel">
       <h2>Connect worker</h2>
       <form id="setup">
-        <label>Coordinator URL
-          <input type="url" id="url" placeholder="https://your-coordinator-url" required>
+        <label>Public Coordinator URL <span class="hint">(HTTPS only)</span>
+          <input type="url" id="url" placeholder="https://your-public-coordinator-url" required>
         </label>
         <label>Provider token
           <input id="token" type="password" autocomplete="off" placeholder="Enter your worker token" required>
@@ -39,6 +53,11 @@
           <span class="cap-label">Auto-detected capabilities</span>
           <div id="capabilities" class="cap-list">Detecting…</div>
         </div>
+
+        <label id="docker-toggle-row" class="checkbox-row" hidden>
+          <input id="use-docker-blender" type="checkbox">
+          <span>Use isolated Docker Blender for uploaded scenes (render-only)</span>
+        </label>
 
         <label id="blender-row">Blender path <span class="hint">(optional if already detected)</span>
           <input id="blender" type="text" placeholder="Auto-detected or paste full path to blender">
@@ -55,8 +74,10 @@
 
     <section class="panel">
       <h2>Current work</h2>
-      <p id="task">No assignment</p>
-      <p id="completed">0 results uploaded this session</p>
+      <div class="task-card">
+        <p id="task">No assignment</p>
+        <p id="completed">0 results uploaded this session</p>
+      </div>
       <h2>Worker activity</h2>
       <ol id="activity" aria-label="Worker activity"></ol>
     </section>

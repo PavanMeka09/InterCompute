@@ -1,9 +1,6 @@
 # InterCompute worker setup
 
-Extract the worker ZIP, then open a terminal in the extracted folder. Only the
-coordinator operator runs server.py. Each worker needs the coordinator's LAN URL
-and its own registered worker token, shared privately. Keep the worker files
-and coordinator on the same InterCompute version.
+Only the coordinator operator runs `server.py` behind a public HTTPS reverse proxy or tunnel. Each worker needs the coordinator's public HTTPS URL (`https://...`) and its own registered worker token, shared privately. Local network (`http://`, `localhost`, and private LAN IP) coordinator URLs are rejected. Keep the worker files and coordinator on the same InterCompute version.
 
 Install Python 3.10 or later and an NVIDIA driver. Run nvidia-smi -L to check
 that the GPU is visible. For Blender, install Blender 4.5 LTS. Use a trusted
@@ -45,17 +42,14 @@ above to offer both services. The dataset downloads during preparation.
 The ZIP includes the worker and its bundled workload scripts. Python, drivers,
 Blender, and PyTorch are installed on the destination laptop.
 
-## Provider dashboard (v0.2)
+## Provider dashboard (v0.4)
 
 Run the Windows EXE or Linux x64 executable without arguments. It opens a
 provider dashboard in your browser on that laptop. Keep the provider process
 running. The dashboard shows GPU utilization, memory, temperature, recent
 activity, the current task, and the number of results uploaded this session.
 
-Enter the coordinator URL and your individual provider token. For a two-laptop
-demo, use your coordinator's private LAN IP, such as `http://192.168.1.50:8000`.
-Use HTTPS outside an isolated demo network. The renter uses the coordinator
-website in a browser and signs in with a renter account.
+Enter the public HTTPS coordinator URL (`https://...`) and your individual provider token. Local HTTP and LAN IP addresses are disabled. The renter uses the coordinator's public HTTPS website in a browser and signs in with a renter account.
 
 On the coordinator, configure a distinct token per laptop in
 `INTERCOMPUTE_WORKERS`. Bind the coordinator to the LAN with

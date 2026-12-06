@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>InterCompute · Campus GPU Lab</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
@@ -16,6 +17,7 @@
         <span class="brand-tag">Campus GPU Lab</span>
       </a>
       <div class="bar-right">
+        <span id="attestation-pill" class="user-pill" hidden>RATS: <strong id="attestation-mode">—</strong></span>
         <span id="last-sync" class="sync-pill" hidden><span class="dot" aria-hidden="true"></span><span id="sync-text">Connecting…</span></span>
         <span id="user-pill" class="user-pill" hidden>Signed in as <strong id="renter-name">—</strong></span>
         <button type="button" id="logout-btn" class="ghost-btn" hidden>Sign out</button>
@@ -39,7 +41,7 @@
           </div>
           <div class="feature-item">
             <strong>Blender CUDA Rendering</strong>
-            <span>Distributed frame rendering, live previews, and one-click ZIP export.</span>
+            <span>Distributed frame rendering, live turntable player, and ZIP export.</span>
           </div>
           <div class="feature-item">
             <strong>RATS Security Gate</strong>
@@ -56,8 +58,8 @@
             <span class="worker-details">Download the provider app and connect with your coordinator URL and token.</span>
           </div>
           <div class="provider-downloads">
-            <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Windows-x64.exe">Windows x64 (.exe)</a>
-            <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Linux-x64">Linux x64 (binary)</a>
+            <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.4.0/InterCompute-Provider-Windows-x64.exe">Windows x64 (.exe)</a>
+            <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.4.0/InterCompute-Provider-Linux-x64">Linux x64 (binary)</a>
           </div>
         </div>
       </div>
@@ -87,7 +89,7 @@
       <div class="heading">
         <div>
           <h1>GPU workspace</h1>
-          <p>Submit jobs, monitor live worker telemetry, and download completed outputs.</p>
+          <p>Submit jobs, monitor live scheduler &amp; worker telemetry, and inspect completed outputs.</p>
         </div>
         <div class="balance-card">
           <strong id="balance">—</strong>
@@ -98,17 +100,24 @@
       <p id="connection" class="alert-banner" role="status" aria-live="polite" hidden></p>
 
       <section class="metrics-bar" aria-label="Your live task activity">
-        <div class="metric-card"><span>Queued tasks</span><strong id="task-queued">—</strong></div>
-        <div class="metric-card"><span>Running now</span><strong id="task-running">—</strong></div>
-        <div class="metric-card"><span>Completed</span><strong id="task-complete">—</strong></div>
-        <div class="metric-card"><span>Retried / recovered</span><strong id="task-retried">—</strong></div>
+        <div class="metric-card"><span>Queued tasks</span><strong id="task-queued">—</strong><small class="metric-sub" id="cluster-active">Cluster active: —</small></div>
+        <div class="metric-card"><span>Running now</span><strong id="task-running">—</strong><small class="metric-sub" id="workers-busy-sub">Workers busy: —</small></div>
+        <div class="metric-card"><span>Completed (yours)</span><strong id="task-complete">—</strong><small class="metric-sub" id="cluster-complete">Cluster total: —</small></div>
+        <div class="metric-card"><span>Retried / recovered</span><strong id="task-retried">—</strong><small class="metric-sub" id="metric-recovered-sub">0 lease recoveries</small></div>
       </section>
 
-      <section class="metrics-bar" aria-label="Runtime and security metrics">
-        <div class="metric-card accent-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong></div>
-        <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong></div>
+      <section class="metrics-bar" aria-label="Scheduler and cluster performance">
+        <div class="metric-card accent-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong><small class="metric-sub" id="metric-compute-sub">0.0 s compute</small></div>
+        <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong><small class="metric-sub" id="metric-avg-task">Avg task —</small></div>
+        <div class="metric-card"><span>Mean placement J(i, k)</span><strong id="metric-cost">—</strong><small class="metric-sub" id="metric-uplink">Mean uplink —</small></div>
+        <div class="metric-card"><span>Checkpoints · Resumes</span><strong id="metric-checkpoints">0 / 0</strong><small class="metric-sub" id="metric-ended">0 failed · 0 cancelled</small></div>
+      </section>
+
+      <section class="metrics-bar compact-bar" aria-label="Security and ledger status">
         <div class="metric-card"><span>RATS attested workers</span><strong id="metric-attested">—</strong></div>
-        <div class="metric-card"><span>Credit ledger</span><strong id="metric-ledger">—</strong></div>
+        <div class="metric-card"><span>Attestation gate</span><strong id="metric-gate">—</strong></div>
+        <div class="metric-card"><span>Credit ledger invariant</span><strong id="metric-ledger">—</strong></div>
+        <div class="metric-card"><span>Credit breakdown</span><strong id="metric-credits-split">—</strong></div>
       </section>
 
       <div class="layout">
@@ -119,7 +128,13 @@
           </div>
 
           <form id="new-job" aria-labelledby="new-title">
-            <h2 id="new-title">Run an ML experiment</h2>
+            <div class="panel-head">
+              <h2 id="new-title">Run an ML experiment</h2>
+              <div class="preset-btns">
+                <button type="button" id="preset-quick" class="ghost-btn small">Quick demo (2)</button>
+                <button type="button" id="preset-full" class="ghost-btn small">Full sweep (6)</button>
+              </div>
+            </div>
             <div class="input-options">
               <label for="dataset-source">Dataset
                 <select id="dataset-source"><option value="mnist">MNIST digits (built-in)</option><option value="csv">Upload a custom CSV</option></select>
@@ -130,29 +145,38 @@
                   <select id="custom-model"><option value="linear">Linear classifier</option><option value="mlp">Small neural network (MLP)</option></select>
                 </label>
                 <p class="worker-details">UTF-8 CSV up to 256 KiB with numeric features and a final <code>label</code> column (min 20 rows, 2+ samples per class).</p>
-                <a class="portal-link" href="/sample-classification.csv" download>Download example CSV</a>
+                <div class="csv-actions">
+                  <button type="button" id="use-sample-csv" class="ghost-btn small">Load built-in sample CSV</button>
+                  <a class="portal-link" href="/sample-classification.csv" download>Download example CSV</a>
+                </div>
               </div>
             </div>
             <fieldset>
               <legend>Learning rates</legend>
               <div class="rates">
-                <label><input type="checkbox" value="0.0001" checked>0.0001</label>
-                <label><input type="checkbox" value="0.0003" checked>0.0003</label>
+                <label><input type="checkbox" value="0.0001">0.0001</label>
+                <label><input type="checkbox" value="0.0003">0.0003</label>
                 <label><input type="checkbox" value="0.001" checked>0.001</label>
-                <label><input type="checkbox" value="0.003" checked>0.003</label>
+                <label><input type="checkbox" value="0.003">0.003</label>
                 <label><input type="checkbox" value="0.01" checked>0.01</label>
-                <label><input type="checkbox" value="0.03" checked>0.03</label>
+                <label><input type="checkbox" value="0.03">0.03</label>
               </div>
             </fieldset>
             <label class="epochs" for="epochs">Epochs per trial
-              <select id="epochs"><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option></select>
+              <select id="epochs"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option></select>
             </label>
             <div class="submit-row"><span id="quote"></span><button id="submit" type="submit" class="primary-btn">Queue experiment</button></div>
             <p id="form-message" role="status" aria-live="polite" hidden></p>
           </form>
 
           <form id="new-render" aria-labelledby="render-title" hidden>
-            <h2 id="render-title">Render a Blender animation</h2>
+            <div class="panel-head">
+              <h2 id="render-title">Render a Blender animation</h2>
+              <div class="preset-btns">
+                <button type="button" id="preset-render-4" class="ghost-btn small">4 frames</button>
+                <button type="button" id="preset-render-12" class="ghost-btn small">12 frames</button>
+              </div>
+            </div>
             <div class="input-options">
               <label for="scene-source">Scene source
                 <select id="scene-source"><option value="bundled">GPU turntable (built-in)</option><option value="upload">Upload a .blend scene</option></select>
@@ -167,7 +191,7 @@
               <p class="worker-details" id="frame-help">Choose up to 24 consecutive frames from the 60-frame turntable.</p>
               <div class="frame-range">
                 <label for="first-frame">First frame<input id="first-frame" type="number" min="1" max="60" value="1" required aria-describedby="frame-help"></label>
-                <label for="last-frame">Last frame<input id="last-frame" type="number" min="1" max="60" value="12" required aria-describedby="frame-help"></label>
+                <label for="last-frame">Last frame<input id="last-frame" type="number" min="1" max="60" value="8" required aria-describedby="frame-help"></label>
               </div>
             </fieldset>
             <div class="submit-row"><span id="render-quote"></span><button id="render-submit" type="submit" class="primary-btn">Queue render</button></div>
@@ -188,17 +212,35 @@
       <section class="history" aria-labelledby="history-title">
         <div class="section-head">
           <h2 id="history-title">Job monitor</h2>
+          <div class="job-filters" role="group" aria-label="Filter jobs">
+            <button type="button" class="filter-btn" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-btn" data-filter="active" aria-pressed="false">Active</button>
+            <button type="button" class="filter-btn" data-filter="complete" aria-pressed="false">Completed</button>
+            <button type="button" class="filter-btn" data-filter="ended" aria-pressed="false">Ended</button>
+          </div>
         </div>
         <div id="jobs"><p class="empty">Queued jobs and results will appear here.</p></div>
       </section>
 
-      <section class="history" aria-labelledby="security-title">
+      <section id="security-section" class="history" aria-labelledby="security-title">
         <div class="section-head">
           <h2 id="security-title">Security &amp; RATS attestation log</h2>
+          <span class="brand-tag">Operator audit view</span>
         </div>
         <div class="panel" id="security-events" aria-live="polite"><p class="empty">No security events recorded yet.</p></div>
       </section>
     </div>
   </main>
+
+  <dialog id="frame-modal" class="frame-modal" aria-label="Rendered frame preview">
+    <div class="modal-head">
+      <strong id="modal-title">Frame preview</strong>
+      <button type="button" id="modal-close" class="ghost-btn small">Close</button>
+    </div>
+    <img id="modal-img" alt="Rendered frame preview">
+    <div class="modal-foot">
+      <a id="modal-download" class="portal-link" download>Download PNG</a>
+    </div>
+  </dialog>
 </body>
 </html>

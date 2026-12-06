@@ -1,8 +1,8 @@
 """Local browser interface for the existing provider executable."""
 import hmac
-import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -14,7 +14,8 @@ import webbrowser
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+
+import security
 
 ROOT = Path(__file__).resolve().parent
 MNIST_FILES = (
@@ -26,24 +27,7 @@ MNIST_FILES = (
 
 
 def coordinator_origin(raw):
-    try:
-        url = urlsplit(raw.strip())
-        if (not url.hostname or url.username or url.password or url.path not in ("", "/")
-                or url.query or url.fragment or any(c.isspace() for c in raw.strip())):
-            raise ValueError()
-        _ = url.port
-        if url.scheme == "http" and url.hostname != "localhost":
-            address = ipaddress.ip_address(url.hostname)
-            if not (address.is_loopback or (address.version == 4 and any(address in subnet for subnet in (
-                ipaddress.ip_network("10.0.0.0/8"), ipaddress.ip_network("172.16.0.0/12"),
-                ipaddress.ip_network("192.168.0.0/16"),
-            )))):
-                raise ValueError()
-        elif url.scheme not in ("http", "https"):
-            raise ValueError()
-        return f"{url.scheme}://{url.netloc}"
-    except ValueError:
-        raise ValueError("Enter an HTTPS coordinator URL, or an HTTP address on your private LAN.") from None
+    return security.validate_public_coordinator_url(raw)
 
 
 def find_blender(default_blender=None, override=""):
@@ -149,6 +133,16 @@ class ProviderSession:
         self.status = "Stopped"
         self.task = None
         self.completed = 0
+        self.failed = 0
+        self.claims = 0
+        self.checkpoints = 0
+        self.total_compute_seconds = 0.0
+        self.last_task_seconds = None
+        self.last_uplink_mbps = None
+        self.last_placement_cost = None
+        self.active_mode = None
+        self.last_error = None
+        self.started_at = None
         self.gpu = None
         self.ml_python = None
         self.ml_dataset = None
@@ -167,16 +161,34 @@ class ProviderSession:
 
     def poll_gpu(self):
         while not self.stop_gpu.is_set():
+            gpu_info = None
             try:
                 result = subprocess.check_output(
-                    ["nvidia-smi", "--id=0", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                    ["nvidia-smi", "--id=0",
+                     "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit,clocks.current.graphics",
                      "--format=csv,noheader,nounits"], text=True, timeout=3,
                     stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                name, usage, used, total, temp = [value.strip() for value in result.strip().split(",")]
-                self.gpu = dict(name=name, usage=usage, used=used, total=total, temp=temp)
+                parts = [value.strip() for value in result.strip().split(",")]
+                if len(parts) >= 8:
+                    gpu_info = dict(
+                        name=parts[0], usage=parts[1], used=parts[2], total=parts[3], temp=parts[4],
+                        power=parts[5], powerLimit=parts[6], clockMhz=parts[7],
+                    )
             except (OSError, subprocess.SubprocessError, ValueError):
-                self.gpu = None
+                gpu_info = None
+            if gpu_info is None:
+                try:
+                    result = subprocess.check_output(
+                        ["nvidia-smi", "--id=0", "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                         "--format=csv,noheader,nounits"], text=True, timeout=3,
+                        stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    name, usage, used, total, temp = [value.strip() for value in result.strip().split(",")]
+                    gpu_info = dict(name=name, usage=usage, used=used, total=total, temp=temp)
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    gpu_info = None
+            self.gpu = gpu_info
             self.stop_gpu.wait(4)
 
     def detected_services(self, blender_override=""):
@@ -187,7 +199,7 @@ class ProviderSession:
             services.extend(["training", "training-upload"])
         if blender or self.docker_blender:
             services.append("blender")
-        if self.docker_blender and not ml_ready:
+        if self.docker_blender:
             services.append("blender-upload")
         return {
             "blender": blender or "",
@@ -199,6 +211,8 @@ class ProviderSession:
     def snapshot(self):
         with self.lock:
             caps = self.detected_services()
+            uptime = round(time.time() - self.started_at, 1) if self.started_at is not None else 0.0
+            avg_task = round(self.total_compute_seconds / self.completed, 2) if self.completed > 0 else None
             return {
                 "status": self.status, "task": self.task, "completed": self.completed,
                 "activity": list(self.activity), "gpu": self.gpu,
@@ -207,6 +221,21 @@ class ProviderSession:
                 "mlReady": caps["mlReady"],
                 "dockerBlender": caps["dockerBlender"],
                 "services": caps["services"],
+                "stats": {
+                    "startedAt": self.started_at,
+                    "uptimeSeconds": uptime,
+                    "claims": self.claims,
+                    "completed": self.completed,
+                    "failed": self.failed,
+                    "checkpoints": self.checkpoints,
+                    "totalComputeSeconds": round(self.total_compute_seconds, 1),
+                    "avgTaskSeconds": avg_task,
+                    "lastTaskSeconds": self.last_task_seconds,
+                    "lastUplinkMbps": self.last_uplink_mbps,
+                    "lastPlacementCost": self.last_placement_cost,
+                    "mode": self.active_mode,
+                    "lastError": self.last_error,
+                },
             }
 
     def start(self, data):
@@ -230,12 +259,13 @@ class ProviderSession:
             raise ValueError("The specified Blender executable could not be found.")
         has_ml = bool(ml_py and ml_data)
         has_blender = bool(blender)
+        prefer_docker_blender = bool(data.get("useDockerBlender"))
 
         if not has_ml and not has_blender and not docker_bl:
             raise ValueError("No supported GPU runtime detected. Install Blender 4.5 LTS (or enter its path) or CUDA PyTorch.")
 
         args = ["--url", url]
-        if docker_bl and not has_ml and not blender_input:
+        if docker_bl and (prefer_docker_blender or (not has_ml and not blender_input)):
             args.extend(("--render-only", "--blender-image", "intercompute-blender:local", "--allow-scene-uploads"))
         else:
             args.append("--native")
@@ -272,6 +302,16 @@ class ProviderSession:
             self.task = None
             self.activity.clear()
             self.completed = 0
+            self.failed = 0
+            self.claims = 0
+            self.checkpoints = 0
+            self.total_compute_seconds = 0.0
+            self.last_task_seconds = None
+            self.last_uplink_mbps = None
+            self.last_placement_cost = None
+            self.active_mode = None
+            self.last_error = None
+            self.started_at = time.time()
             threading.Thread(target=self.collect, args=(self.process, token), daemon=True).start()
 
     def collect(self, process, token):
@@ -286,22 +326,45 @@ class ProviderSession:
                         continue
                     if line.startswith("Worker online"):
                         self.status = "Available"
+                        self.last_error = None
+                        parts = [p.strip() for p in line.split("·")]
+                        if len(parts) >= 3:
+                            self.active_mode = parts[2]
                     elif line.startswith("Running task"):
                         self.task = line
+                        self.claims += 1
                         self.status = "Working"
+                        cost_match = re.search(r"J=([0-9]+(?:\.[0-9]+)?)", line)
+                        if cost_match:
+                            self.last_placement_cost = float(cost_match.group(1))
+                    elif line.startswith("Checkpoint uploaded"):
+                        self.checkpoints += 1
+                    elif line.startswith("Result uploaded in "):
+                        sec_match = re.search(r"Result uploaded in ([0-9]+(?:\.[0-9]+)?) s", line)
+                        if sec_match:
+                            secs = float(sec_match.group(1))
+                            self.last_task_seconds = secs
+                            self.total_compute_seconds += secs
+                        up_match = re.search(r"uplink ([0-9]+(?:\.[0-9]+)?) Mbps", line)
+                        if up_match:
+                            self.last_uplink_mbps = float(up_match.group(1))
                     elif line.startswith("Task ") or line.startswith("Assignment expired"):
                         self.task = None
                         if line.endswith(" · finish"):
                             self.completed += 1
+                        elif line.endswith(" · fail") or line.endswith(" · release") or line.startswith("Assignment expired"):
+                            self.failed += 1
                         self.status = "Available"
-                    elif line.startswith("Coordinator unavailable"):
+                    elif line.startswith("Coordinator unavailable") or line.startswith("Worker auth/attestation error"):
                         self.task = None
-                        self.status = "Reconnecting"
+                        self.last_error = line[:240]
+                        self.status = "Error" if line.startswith("Worker auth/attestation error") else "Reconnecting"
         code = process.wait()
         with self.lock:
             self.status = "Stopped" if self.status == "Stopping" or not code else "Error"
             self.task = None
             self.process = None
+            self.started_at = None
 
     def stop(self):
         with self.lock:
@@ -349,7 +412,8 @@ def run(default_blender=None):
         def do_GET(self):
             assets = {"/": ("index.html", "text/html; charset=utf-8"),
                       "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-                      "/style.css": ("style.css", "text/css; charset=utf-8")}
+                      "/style.css": ("style.css", "text/css; charset=utf-8"),
+                      "/favicon.svg": ("favicon.svg", "image/svg+xml")}
             if self.authorized() and self.path in assets:
                 filename, mime = assets[self.path]
                 return self.send(200, (ROOT / "provider_web" / filename).read_bytes(), mime)

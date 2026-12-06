@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>InterCompute · Campus GPU Lab</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body class="portal">
@@ -14,27 +15,60 @@
     </div>
   </header>
   <main class="shell">
-    <section class="heading portal-heading">
-      <div>
+    <section class="portal-hero">
+      <div class="portal-hero-copy">
         <div class="eyebrow">Peer-to-Peer Campus GPU Pool</div>
-        <h1>Campus GPU Lab</h1>
-        <p class="auth-lead">Run ML training sweeps and Blender 4.5 CUDA renders on GPUs shared by campus providers.</p>
+        <h1>Turn idle student GPUs into a resilient campus lab.</h1>
+        <p class="auth-lead">
+          Run PyTorch parameter sweeps with epoch checkpoint resume, or distribute Blender 4.5 CUDA Cycles animations across campus laptops—secured by RFC 9334 RATS attestation and atomic credit settlement.
+        </p>
+        <div class="portal-cta-row">
+          <a class="portal-button" href="/dashboard">Open renter workspace</a>
+          <a class="portal-button secondary" href="#provider">Share your GPU</a>
+        </div>
+      </div>
+      <div class="portal-preview panel">
+        <img src="/blender-smoke.png" alt="Sample Blender 4.5 Cycles CUDA GPU turntable render produced by InterCompute">
+        <div class="portal-preview-caption">
+          <strong>Live Cycles CUDA Turntable</strong>
+          <span>640 × 360 distributed frame rendering with instant previews &amp; ZIP export</span>
+        </div>
       </div>
     </section>
+
+    <section class="feature-grid portal-features" aria-label="Platform capabilities">
+      <div class="feature-item">
+        <strong>ML Sweeps &amp; Epoch Checkpoints</strong>
+        <span>MNIST CNN sweeps &amp; custom CSV classifiers that resume from the last saved epoch after worker disconnect.</span>
+      </div>
+      <div class="feature-item">
+        <strong>Distributed Blender 4.5 CUDA</strong>
+        <span>Built-in GPU turntable or sandboxed `.blend` scene uploads with frame-level failover and one-click ZIP download.</span>
+      </div>
+      <div class="feature-item">
+        <strong>RATS Challenge Attestation</strong>
+        <span>Single-use challenge nonces, SHA-256 workload digests, least-privilege containers, and isolated renter wallets.</span>
+      </div>
+      <div class="feature-item">
+        <strong>Risk-Adjusted J(i, k) &amp; GOR</strong>
+        <span>Places work on fast-uplink, low-churn GPUs while tracking real-time Goodput-to-Overhead Ratio and recovery latency.</span>
+      </div>
+    </section>
+
     <div class="layout portal-grid">
       <section class="panel portal-panel">
         <h2>Submit a compute job</h2>
-        <p>Sign in with your campus lab account to run MNIST sweeps, upload custom CSV datasets, or render Blender animations and download results.</p>
+        <p>Sign in with your campus lab account to run MNIST sweeps, upload custom CSV datasets, or render Blender animations and compare results visually.</p>
         <a class="portal-button" href="/dashboard">Open renter workspace</a>
       </section>
       <section class="panel portal-panel" id="provider">
         <h2>Share your GPU</h2>
-        <p>Download the provider app, open its dashboard, and enter the coordinator HTTPS address and token supplied by your lab operator.</p>
+        <p>Download the provider app, open its local dashboard, and connect using the coordinator URL and provider token from your lab operator.</p>
         <div class="provider-downloads">
-          <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Windows-x64.exe">Windows x64 · EXE</a>
-          <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.3.0/InterCompute-Provider-Linux-x64">Linux x64 · executable</a>
+          <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.4.0/InterCompute-Provider-Windows-x64.exe">Windows x64 · EXE</a>
+          <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.4.0/InterCompute-Provider-Linux-x64">Linux x64 · executable</a>
         </div>
-        <p class="worker-details">Requires an NVIDIA GPU and driver. Blender rendering requires Blender; optional ML training uses a local CUDA PyTorch environment.</p>
+        <p class="worker-details">Requires an NVIDIA GPU and driver. Blender rendering requires Blender 4.5 LTS; ML training uses a local CUDA PyTorch environment.</p>
       </section>
     </div>
   </main>

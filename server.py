@@ -57,12 +57,12 @@ def balances(db, owner):
     return store.balances(db, owner)
 
 
-def snapshot(db, now, owner, audit_renter="student"):
+def snapshot(db, now, owner, audit_renter="student", require_attestation=False):
     jobs = [dict(row) for row in db.execute(
         "SELECT id,created,deadline,kind,owner,input_name,model FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))]
     trials = db.execute("""
         SELECT trials.id,job,rate,epochs,status,worker,attempts,accuracy,seconds,gpu,error,frame,
-            recovery_seconds,checkpoint_epoch,resumed_from_epoch,
+            recovery_seconds,checkpoint_epoch,resumed_from_epoch,placement_cost,
             EXISTS (SELECT 1 FROM trained_models WHERE trial=trials.id) AS model_ready
         FROM trials JOIN jobs ON jobs.id=trials.job WHERE owner=? ORDER BY trials.id
     """, (owner,))
@@ -77,7 +77,12 @@ def snapshot(db, now, owner, audit_renter="student"):
                 EXISTS(SELECT 1 FROM trials WHERE worker=workers.id AND status='running') AS busy,
                 COALESCE((SELECT SUM(amount) FROM credits WHERE worker=workers.id AND trial IN (
                     SELECT trials.id FROM trials JOIN jobs ON jobs.id=trials.job WHERE owner=?
-                )),0) AS earned
+                )),0) AS earned,
+                COALESCE((SELECT COUNT(*) FROM trials WHERE worker=workers.id AND status='complete'),0) AS completed_count,
+                COALESCE((SELECT SUM(seconds) FROM trials WHERE worker=workers.id AND status='complete'),0.0) AS total_compute_seconds,
+                (SELECT placement_cost FROM trials WHERE worker=workers.id AND placement_cost IS NOT NULL ORDER BY id DESC LIMIT 1) AS last_placement_cost,
+                (SELECT CASE WHEN frame IS NOT NULL THEN 'Blender frame #' || frame ELSE 'ML lr=' || rate END
+                    FROM trials WHERE worker=workers.id AND status='running' ORDER BY id DESC LIMIT 1) AS active_task
             FROM workers ORDER BY id
         """, (now - LEASE_SECONDS, owner))
     ]
@@ -85,12 +90,20 @@ def snapshot(db, now, owner, audit_renter="student"):
         worker["services"] = json.loads(worker["services"])
         worker["attested"] = bool(worker["attested"])
         claims = worker.get("total_claims") or 0
+        completed_count = worker.get("completed_count") or 0
+        total_secs = float(worker.get("total_compute_seconds") or 0.0)
         worker["churnRate"] = round((worker.get("churn_events") or 0) / claims, 3) if claims > 0 else 0.0
+        worker["completedCount"] = completed_count
+        worker["totalComputeSeconds"] = round(total_secs, 1)
+        worker["avgTaskSeconds"] = round(total_secs / completed_count, 2) if completed_count > 0 else None
+        worker["lastPlacementCost"] = worker.pop("last_placement_cost", None)
+        worker["activeTask"] = worker.pop("active_task", None)
+    is_audit_viewer = owner == audit_renter
     security_events = [
         dict(row) for row in db.execute(
             "SELECT id,created,event_type,actor,severity,detail FROM security_events ORDER BY id DESC LIMIT 12"
         )
-    ] if owner == audit_renter else []
+    ] if is_audit_viewer else []
     credit_summary = balances(db, owner)
     ledger_balanced = (
         credit_summary["available"] + credit_summary["reserved"] + credit_summary["spent"] == STARTING_CREDITS
@@ -105,6 +118,8 @@ def snapshot(db, now, owner, audit_renter="student"):
         "leaseSeconds": LEASE_SECONDS,
         "metrics": scheduler.compute_metrics(db),
         "securityEvents": security_events,
+        "isAuditViewer": is_audit_viewer,
+        "requireAttestation": bool(require_attestation),
     }
 
 
@@ -144,9 +159,33 @@ class Handler(BaseHTTPRequestHandler):
         return self.server.workload_digests
 
     def _session_secret(self):
-        if not hasattr(self.server, "session_secret"):
-            self.server.session_secret = secrets.token_bytes(32)
-        return self.server.session_secret
+        secret = getattr(self.server, "session_secret", None)
+        if secret is not None:
+            return secret
+        env_secret = os.environ.get("INTERCOMPUTE_SESSION_SECRET")
+        if env_secret:
+            secret = env_secret.encode()
+        elif str(DB) != ":memory:":
+            key_path = DB.parent / ".session_secret"
+            try:
+                if key_path.is_file():
+                    raw = key_path.read_bytes().strip()
+                    if len(raw) >= 32:
+                        secret = raw
+            except OSError:
+                secret = None
+            if secret is None:
+                secret = secrets.token_bytes(32)
+                try:
+                    key_path.parent.mkdir(parents=True, exist_ok=True)
+                    key_path.write_bytes(secret)
+                    os.chmod(key_path, 0o600)
+                except OSError:
+                    pass
+        else:
+            secret = secrets.token_bytes(32)
+        self.server.session_secret = secret
+        return secret
 
     def _session_cookie_flags(self):
         proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
@@ -159,8 +198,19 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             pass
 
+    def _client_ip(self):
+        peer = self.client_address[0]
+        if getattr(self.server, "public_only", False) and peer in ("127.0.0.1", "::1"):
+            forwarded = (
+                self.headers.get("CF-Connecting-IP", "").strip()
+                or self.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+            )
+            if forwarded:
+                return forwarded[:64]
+        return peer
+
     def renter(self):
-        client_ip = self.client_address[0]
+        client_ip = self._client_ip()
         if self._limiter().is_blocked(client_ip):
             raise ApiError(429, "Too many failed authentication attempts")
         cookie_header = self.headers.get("Cookie", "")
@@ -188,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
     def login_renter(self):
         if self.headers.get_content_type() != "application/json":
             raise ApiError(415, "Use application/json")
-        client_ip = self.client_address[0]
+        client_ip = self._client_ip()
         if self._limiter().is_blocked(client_ip):
             raise ApiError(429, "Too many failed authentication attempts")
         data = self.body(2048)
@@ -214,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(200, {"ok": True}, headers={"Set-Cookie": cookie})
 
     def worker(self):
-        client_ip = self.client_address[0]
+        client_ip = self._client_ip()
         if self._limiter().is_blocked(f"w:{client_ip}"):
             raise ApiError(429, "Too many failed worker authentication attempts")
         supplied = self.headers.get("Authorization", "").encode()
@@ -243,9 +293,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.handle_request()
 
+    def _require_public_https(self, path):
+        if not getattr(self.server, "public_only", False) or path == "/api/health":
+            return
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip().lower()
+        raw_host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip() or self.headers.get("Host", "").strip()
+        try:
+            hostname = urlsplit(f"//{raw_host}").hostname or ""
+        except ValueError:
+            hostname = ""
+        if proto != "https" or not security.is_public_hostname(hostname):
+            raise ApiError(403, "Public HTTPS origin required; local network access is disabled")
+
     def handle_request(self):
         path = urlsplit(self.path).path
         try:
+            self._require_public_https(path)
             if path == "/api/worker/challenge":
                 worker = self.worker()
                 if self.command != "GET":
@@ -270,12 +333,27 @@ class Handler(BaseHTTPRequestHandler):
                     "/home": ("home.html", "text/html; charset=utf-8"),
                     "/offline.html": ("offline.html", "text/html; charset=utf-8"),
                     "/sample-classification.csv": ("sample-classification.csv", "text/csv; charset=utf-8"),
+                    "/blender-smoke.png": ("blender-smoke.png", "image/png"),
+                    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
                 }
                 if self.command == "GET" and path in assets:
                     name, mime = assets[path]
                     return self.respond(200, (ROOT / "web" / name).read_bytes(), mime)
+                if self.command == "GET" and path == "/api/health":
+                    now = time.time()
+                    with read_only() as db:
+                        online = db.execute(
+                            "SELECT COUNT(*) FROM workers WHERE seen > ?", (now - LEASE_SECONDS,)
+                        ).fetchone()[0]
+                        balanced = store.verify_all_ledgers(db)
+                    return self.respond(200, {
+                        "ok": True,
+                        "workersOnline": online,
+                        "requireAttestation": bool(getattr(self.server, "require_attestation", False)),
+                        "ledgerBalanced": balanced,
+                    })
                 if self.command == "POST" and path == "/api/login":
                     return self.login_renter()
                 if self.command == "POST" and path == "/api/logout":
@@ -289,6 +367,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.render_download(path.removeprefix("/api/renders/"), owner)
                 if self.command == "GET" and path == "/api/state":
                     now = time.time()
+                    audit_renter = getattr(self.server, "audit_renter", "student")
+                    req_att = getattr(self.server, "require_attestation", False)
                     with read_only() as db:
                         needs_expire = db.execute("""
                             SELECT 1 FROM trials JOIN jobs ON jobs.id=trials.job
@@ -297,11 +377,11 @@ class Handler(BaseHTTPRequestHandler):
                             LIMIT 1
                         """, (now, now)).fetchone() is not None
                         if not needs_expire:
-                            result = snapshot(db, now, owner, getattr(self.server, "audit_renter", "student"))
+                            result = snapshot(db, now, owner, audit_renter, req_att)
                     if needs_expire:
                         with transaction() as db:
                             expire(db, now)
-                            result = snapshot(db, now, owner, getattr(self.server, "audit_renter", "student"))
+                            result = snapshot(db, now, owner, audit_renter, req_att)
                 elif self.command == "POST" and path == "/api/jobs":
                     if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
@@ -374,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def model_download(self, trial_id, owner):
         parsed_id = security.validate_positive_int(trial_id)
+        if parsed_id is None:
+            raise ApiError(404, "Model is not ready")
         with read_only() as db:
             row = db.execute("""
                 SELECT data FROM trained_models JOIN trials ON trials.id=trained_models.trial
@@ -450,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
                     attested = 1
                     attestation_digest = digest
                     security.log_security_event_deduped(
-                        db, "attestation_verified", worker, f"RATS {digest}", min_interval=60, severity="info", now=now
+                        db, "attestation_verified", worker, "RATS workload & hardware verified", min_interval=60, severity="info", now=now
                     )
                 elif require_attestation and action == "claim":
                     security.log_security_event_deduped(
@@ -478,9 +560,9 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("UPDATE workers SET total_claims=total_claims+1 WHERE id=?", (worker,))
                 db.execute("""
                     UPDATE trials SET status='running', worker=?, assignment=?, lease=?, attempts=attempts+1,
-                        gpu=?, error=NULL, resumed_from_epoch=?,
+                        gpu=?, error=NULL, resumed_from_epoch=?, placement_cost=?,
                         recovery_seconds=COALESCE(? - interrupted_at,recovery_seconds), interrupted_at=NULL WHERE id=?
-                """, (worker, token, now + LEASE_SECONDS, gpu, resumed_epoch, now, trial["id"]))
+                """, (worker, token, now + LEASE_SECONDS, gpu, resumed_epoch, score, now, trial["id"]))
                 payload = {
                     "id": trial["id"], "rate": trial["rate"], "epochs": trial["epochs"],
                     "frame": trial["frame"], "kind": trial["kind"],
@@ -631,7 +713,7 @@ def main():
     if (not isinstance(tokens, dict) or not tokens
             or any(not name or not isinstance(token, str) or not token for name, token in tokens.items())
             or len(set(tokens.values())) != len(tokens)):
-        raise SystemExit("Set INTERCOMPUTE_PASSWORD and INTERCOMPUTE_WORKERS (JSON worker names to distinct tokens).")
+        raise SystemExit("Set INTERCOMPUTE_WORKERS (JSON worker names to distinct tokens).")
     store.initialize(DB)
     bind = os.environ.get("INTERCOMPUTE_BIND", "127.0.0.1")
     port = int(os.environ.get("INTERCOMPUTE_PORT", "8000"))
@@ -640,7 +722,8 @@ def main():
         server.tokens = tokens
         server.audit_renter = os.environ.get("INTERCOMPUTE_AUDIT_RENTER", "student")
         server.require_attestation = os.environ.get("INTERCOMPUTE_REQUIRE_ATTESTATION") == "1"
-        print(f"InterCompute at http://{bind}:{port}", flush=True)
+        server.public_only = os.environ.get("INTERCOMPUTE_ALLOW_LOCAL") != "1"
+        print(f"InterCompute at http://{bind}:{port} (public_only={server.public_only})", flush=True)
         server.serve_forever()
 
 

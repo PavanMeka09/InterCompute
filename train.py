@@ -191,7 +191,7 @@ def train(rate, epochs, checkpoint_dir=None, resume=False, dataset=None, archite
             for images, labels in zip(val_x.split(128), val_y.split(128))
         )
         accuracy = correct.item() / len(val_y)
-    result = {"accuracy": accuracy, "seconds": round(time.monotonic() - started, 4)}
+    result = {"accuracy": accuracy, "seconds": max(round(time.monotonic() - started, 4), 0.0001)}
     if dataset is not None:
         result["model"] = {
             "architecture": architecture, **metadata,
