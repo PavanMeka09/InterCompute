@@ -344,7 +344,11 @@ byId("select-training").addEventListener("click", () => selectService(false));
 byId("select-blender").addEventListener("click", () => selectService(true));
 function updateInputs() {
   byId("custom-training").hidden = datasetSource.value !== "csv";
-  byId("custom-render").hidden = sceneSource.value !== "upload";
+  const uploadedScene = sceneSource.value === "upload";
+  byId("custom-render").hidden = !uploadedScene;
+  byId("frame-help").textContent = uploadedScene
+    ? "Choose up to 24 frames from your scene. Output is 640 × 360 PNG."
+    : "Choose up to 24 frames from the 60-frame turntable. Output is 640 × 360 PNG.";
   updateQuote();
 }
 form.addEventListener("change", updateInputs);
