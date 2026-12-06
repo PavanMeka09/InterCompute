@@ -51,7 +51,7 @@ def balances(db, owner):
     return store.balances(db, owner)
 
 
-def snapshot(db, now, owner):
+def snapshot(db, now, owner, audit_renter="student"):
     jobs = [dict(row) for row in db.execute(
         "SELECT * FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))]
     trials = db.execute("""
@@ -83,7 +83,7 @@ def snapshot(db, now, owner):
         dict(row) for row in db.execute(
             "SELECT id,created,event_type,actor,severity,detail FROM security_events ORDER BY id DESC LIMIT 12"
         )
-    ]
+    ] if owner == audit_renter else []
     credit_summary = balances(db, owner)
     ledger_balanced = (
         credit_summary["available"] + credit_summary["reserved"] + credit_summary["spent"] == STARTING_CREDITS
@@ -231,11 +231,11 @@ class Handler(BaseHTTPRequestHandler):
                             LIMIT 1
                         """, (now, now)).fetchone() is not None
                         if not needs_expire:
-                            result = snapshot(db, now, owner)
+                            result = snapshot(db, now, owner, getattr(self.server, "audit_renter", "student"))
                     if needs_expire:
                         with transaction() as db:
                             expire(db, now)
-                            result = snapshot(db, now, owner)
+                            result = snapshot(db, now, owner, getattr(self.server, "audit_renter", "student"))
                 elif self.command == "POST" and path == "/api/jobs":
                     if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
@@ -501,6 +501,7 @@ def main():
     with ThreadingHTTPServer((bind, port), Handler) as server:
         server.renters = renters
         server.tokens = tokens
+        server.audit_renter = os.environ.get("INTERCOMPUTE_AUDIT_RENTER", "student")
         server.require_attestation = os.environ.get("INTERCOMPUTE_REQUIRE_ATTESTATION") == "1"
         print(f"InterCompute at http://{bind}:{port}", flush=True)
         server.serve_forever()

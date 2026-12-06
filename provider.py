@@ -2,6 +2,7 @@
 import getpass
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -10,6 +11,23 @@ import worker
 
 
 def main():
+    if getattr(sys, "frozen", False):
+        if os.name == "nt":
+            # Child processes need their own DLL search path, not the bundle's.
+            import ctypes
+            ctypes.windll.kernel32.SetDllDirectoryW(None)
+        elif "LD_LIBRARY_PATH_ORIG" in os.environ:
+            os.environ["LD_LIBRARY_PATH"] = os.environ["LD_LIBRARY_PATH_ORIG"]
+        else:
+            os.environ.pop("LD_LIBRARY_PATH", None)
+
+    if sys.argv[1:] == ["--prepare-ml"]:
+        python = os.environ.get("INTERCOMPUTE_PYTHON")
+        dataset = os.environ.get("INTERCOMPUTE_DATASET")
+        if not python or not dataset:
+            raise SystemExit("Set INTERCOMPUTE_PYTHON and INTERCOMPUTE_DATASET before preparing ML.")
+        subprocess.run([python, str(worker.ROOT / "train.py"), "--prepare"], check=True)
+        return
     if len(sys.argv) > 1:
         if getattr(sys, "frozen", False) and "--render-only" not in sys.argv and not {
             "--help", "-h",
