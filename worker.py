@@ -137,7 +137,7 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                  "--checkpoint-dir", "/checkpoints" if image else str(directory)]
         if trial.get("checkpoint_b64"):
             flags.append("--resume")
-        native = [sys.executable, str(ROOT / "train.py")]
+        native = [os.environ.get("INTERCOMPUTE_PYTHON", sys.executable), str(ROOT / "train.py")]
         if image:
             container_user = f"{os.getuid()}:{os.getgid()}"
             container_options = ["--mount", f"type=bind,source={directory},target=/checkpoints"]
@@ -154,9 +154,9 @@ def run_task(client, trial, assignment, name, image, blender, directory):
     started = time.monotonic()
     last_heartbeat = started
     last_uploaded_epoch = trial.get("checkpoint_epoch", 0) or 0
-    log_offset = 0
     log_buffer = b""
-    with tempfile.TemporaryFile() as output:
+    log_path = directory / "worker.log"
+    with log_path.open("wb") as output, log_path.open("rb") as log:
         process = subprocess.Popen(command, cwd=ROOT, stdout=output, stderr=output)
         try:
             while process.poll() is None:
@@ -164,9 +164,7 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                     return "release", assignment
                 now = time.monotonic()
                 if not rendering:
-                    fd = output.fileno()
-                    while chunk := os.pread(fd, 65536, log_offset):
-                        log_offset += len(chunk)
+                    while chunk := log.read(65536):
                         log_buffer += chunk
                     if b"\n" in log_buffer:
                         *lines, log_buffer = log_buffer.split(b"\n")
@@ -194,9 +192,9 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                 if now - last_heartbeat >= HEARTBEAT_SECONDS:
                     client.post("heartbeat", assignment)
                     last_heartbeat = time.monotonic()
-            size = output.seek(0, os.SEEK_END)
-            output.seek(max(0, size - 8192))
-            logs = output.read().decode(errors="replace").strip()
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - 8192))
+            logs = log.read().decode(errors="replace").strip()
             if process.returncode != 0:
                 print(logs, file=sys.stderr, flush=True)
                 return "fail", dict(assignment, error="Worker process failed. See the worker log.")
@@ -239,6 +237,8 @@ def main():
     token = os.environ.get("INTERCOMPUTE_WORKER_TOKEN")
     if not token:
         parser.error("Set INTERCOMPUTE_WORKER_TOKEN")
+    if os.name == "nt" and not args.native:
+        parser.error("Use --native on Windows, or run the container worker from Linux")
     if (args.blender and not args.native) or (args.blender_image and args.native):
         parser.error("Use --blender with --native or --blender-image in container mode")
     blender = shutil.which(args.blender or "blender") if args.native else None

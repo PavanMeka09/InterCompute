@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>InterCompute · Campus GPU Lab</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="portal">
+  <header class="top"><div class="shell bar"><a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute</a><a class="portal-link" href="/dashboard">Open dashboard</a></div></header>
+  <main class="shell">
+    <section class="heading portal-heading">
+      <div><h1>Campus GPU Lab</h1><p>Run ML training sweeps and Blender renders on GPUs shared by campus providers.</p></div>
+    </section>
+    <div class="layout">
+      <section class="panel portal-panel">
+        <h2>Submit a job</h2>
+        <p>Sign in with your campus lab account to choose a service, track progress, and download your results.</p>
+        <a class="portal-button" href="/dashboard">Open renter dashboard</a>
+      </section>
+      <section class="panel portal-panel" id="provider">
+        <h2>Share your GPU</h2>
+        <p>Download the provider app and enter the coordinator HTTPS address and token supplied by your lab operator.</p>
+        <div class="provider-downloads">
+          <a class="portal-button" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.1.0/InterCompute-Provider-Windows-x64.exe">Windows x64 · EXE</a>
+          <a class="portal-button secondary" href="https://github.com/PavanMeka09/InterCompute/releases/download/provider-v0.1.0/InterCompute-Provider-Linux-x64">Linux x64 · executable</a>
+        </div>
+        <p>Requires an NVIDIA GPU and a driver. Blender rendering also requires Blender. Optional ML training uses a local CUDA-enabled PyTorch environment.</p>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

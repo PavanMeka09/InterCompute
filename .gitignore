@@ -2,3 +2,8 @@
 __pycache__/
 data/
 *.pyc
+.vercel/
+.vercel-static/
+build/
+dist/
+*.spec

@@ -3,3 +3,10 @@
 !Dockerfile
 !Dockerfile.blender
 !render_blender.py
+!Dockerfile.coordinator
+!server.py
+!db.py
+!scheduler.py
+!security.py
+!web/
+!web/**

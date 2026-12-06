@@ -1,0 +1,9 @@
+FROM python:3.12-slim
+WORKDIR /app
+RUN mkdir -p /data && chown 10001:10001 /data
+COPY server.py db.py scheduler.py security.py train.py render_blender.py ./
+COPY web/ ./web/
+ENV PYTHONUNBUFFERED=1 INTERCOMPUTE_BIND=0.0.0.0 INTERCOMPUTE_DB=/data/intercompute.sqlite
+USER 10001:10001
+EXPOSE 8000
+CMD ["python", "server.py"]
