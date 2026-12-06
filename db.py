@@ -8,7 +8,8 @@ STARTING_CREDITS = 100
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id TEXT PRIMARY KEY, created REAL NOT NULL, deadline REAL NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'training', owner TEXT NOT NULL DEFAULT 'student'
+    kind TEXT NOT NULL DEFAULT 'training', owner TEXT NOT NULL DEFAULT 'student',
+    input_name TEXT, input_data BLOB, model TEXT
 );
 CREATE TABLE IF NOT EXISTS workers (
     id TEXT PRIMARY KEY, gpu TEXT NOT NULL, mode TEXT NOT NULL, seen REAL NOT NULL,
@@ -34,6 +35,9 @@ CREATE INDEX IF NOT EXISTS trials_status ON trials(status, id);
 CREATE TABLE IF NOT EXISTS rendered_frames (
     trial INTEGER PRIMARY KEY REFERENCES trials(id), png BLOB NOT NULL
 );
+CREATE TABLE IF NOT EXISTS trained_models (
+    trial INTEGER PRIMARY KEY REFERENCES trials(id), data BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS security_events (
     id INTEGER PRIMARY KEY, created REAL NOT NULL, event_type TEXT NOT NULL,
     actor TEXT NOT NULL, severity TEXT NOT NULL, detail TEXT NOT NULL
@@ -41,6 +45,9 @@ CREATE TABLE IF NOT EXISTS security_events (
 """
 
 MIGRATIONS = (
+    ("jobs", "input_name", "TEXT"),
+    ("jobs", "input_data", "BLOB"),
+    ("jobs", "model", "TEXT"),
     ("jobs", "owner", "TEXT NOT NULL DEFAULT 'student'"),
     ("jobs", "kind", "TEXT NOT NULL DEFAULT 'training'"),
     ("workers", "services", """TEXT NOT NULL DEFAULT '["training"]'"""),
@@ -122,6 +129,14 @@ def expire(db, now):
             error='Worker lease expired', interrupted_at=lease, assignment=NULL, lease=NULL
         WHERE status='running' AND lease <= ?
     """, (now,))
+    discard_finished_uploads(db)
+
+
+def discard_finished_uploads(db):
+    db.execute("""
+        UPDATE jobs SET input_data=NULL WHERE input_data IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM trials WHERE job=jobs.id AND status IN ('queued','running'))
+    """)
 
 
 def balances(db, owner):

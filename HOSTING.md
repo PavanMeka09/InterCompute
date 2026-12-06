@@ -48,16 +48,16 @@ The binaries are for x64 Windows and Linux. They include the launcher, Python
 runtime, and workload scripts. The NVIDIA driver and Blender are installed on
 the provider computer. The downloads are unsigned.
 
-On Windows, run the EXE. On Linux, grant execute permission first:
+On Windows, run the EXE. It opens the provider dashboard on the local laptop. On Linux, grant execute permission first:
 
 ```bash
 chmod +x InterCompute-Provider-Linux-x64
 ./InterCompute-Provider-Linux-x64
 ```
 
-Enter the operator's coordinator HTTPS address and token. If Blender is installed
+Enter the operator's coordinator HTTPS address and token in the provider dashboard. If Blender is installed
 in a custom location, supply its full path. The worker stays connected while
-the console is running. Press Ctrl+C to stop.
+the console is running. Use Stop worker or close the provider console with Ctrl+C.
 
 For ML, first install CUDA-enabled PyTorch in a local virtual environment.
 Set `INTERCOMPUTE_PYTHON` to that environment's absolute Python executable path
@@ -66,5 +66,5 @@ provider binary with `--prepare-ml` once, then run it from the same environment.
 With an installed Blender executable, the worker can offer both services.
 
 The GitHub Actions provider workflow builds both binaries and runs their
-`--help` smoke checks. The portal links to the versioned `provider-v0.1.0`
+`--help` smoke checks. The portal links to the versioned `provider-v0.2.0`
 release. Update the asset links when publishing a new provider version.

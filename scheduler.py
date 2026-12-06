@@ -46,9 +46,10 @@ def select_trial(db, worker_id, services):
     placeholders = ",".join("?" for _ in services)
     candidates = db.execute(
         f"""
-        SELECT trials.id, rate, epochs, frame, kind, checkpoint_epoch, checkpoint_data
+        SELECT trials.id, rate, epochs, frame, kind, checkpoint_epoch, input_name, model
         FROM trials JOIN jobs ON jobs.id = trials.job
-        WHERE status = 'queued' AND kind IN ({placeholders})
+        WHERE status = 'queued' AND
+            (CASE WHEN input_name IS NULL THEN kind ELSE kind || '-upload' END) IN ({placeholders})
         ORDER BY trials.id
         LIMIT 50
         """,

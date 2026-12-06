@@ -11,25 +11,41 @@
   <header class="top"><div class="shell bar"><a href="/" class="brand"><span class="mark" aria-hidden="true">▦</span> InterCompute</a><span class="lab">Campus GPU Lab · <strong id="renter-name">—</strong></span></div></header>
   <main class="shell">
     <div class="heading">
-      <div><h1>GPU services</h1><p>Train models and render animations on the campus GPU pool.</p></div>
+      <div><h1>GPU workspace</h1><p>Submit jobs, watch the GPU pool, and download your results.</p></div>
       <div class="balance"><strong id="balance">—</strong><span>test credits available</span></div>
     </div>
+    <section class="metrics-bar" aria-label="Your live task activity">
+      <div class="metric-card"><span>Queued</span><strong id="task-queued">—</strong></div>
+      <div class="metric-card"><span>Running</span><strong id="task-running">—</strong></div>
+      <div class="metric-card"><span>Completed</span><strong id="task-complete">—</strong></div>
+      <div class="metric-card"><span>Retried</span><strong id="task-retried">—</strong></div>
+    </section>
     <section class="metrics-bar" aria-label="Runtime and security metrics">
       <div class="metric-card"><span>Goodput / Overhead (GOR)</span><strong id="metric-gor">—</strong></div>
       <div class="metric-card"><span>Mean recovery latency</span><strong id="metric-recovery">—</strong></div>
       <div class="metric-card"><span>RATS attested workers</span><strong id="metric-attested">—</strong></div>
       <div class="metric-card"><span>Credit ledger</span><strong id="metric-ledger">—</strong></div>
     </section>
+    <p id="last-sync" class="worker-details"></p>
     <p id="connection" role="status" aria-live="polite" hidden></p>
     <div class="layout">
       <section class="panel" aria-label="Submit a GPU job">
         <div class="services" role="group" aria-label="GPU service">
-          <button type="button" id="select-training" aria-pressed="true" aria-controls="new-job">ML experiment</button>
+          <button type="button" id="select-training" aria-pressed="true" aria-controls="new-job">Train a model</button>
           <button type="button" id="select-blender" aria-pressed="false" aria-controls="new-render">Blender render</button>
         </div>
         <form id="new-job" aria-labelledby="new-title">
           <h2 id="new-title">Run an ML experiment</h2>
-          <div class="specs"><div><span>Dataset</span><strong>MNIST</strong></div><div><span>Model</span><strong>Digit classifier</strong></div></div>
+          <div class="input-options">
+            <label>Dataset <select id="dataset-source"><option value="mnist">MNIST digits</option><option value="csv">Upload a CSV</option></select></label>
+            <div id="custom-training" hidden>
+              <label>CSV dataset <input id="dataset-file" type="file" accept=".csv,text/csv"></label>
+              <label>Model <select id="custom-model"><option value="linear">Linear classifier</option><option value="mlp">Small neural network</option></select></label>
+              <p class="worker-details">UTF-8 CSV, up to 256 KiB. Use numeric features and a final column named <code>label</code>. Include at least 20 rows and two examples per class.</p>
+              <a href="/sample-classification.csv" download>Download example CSV</a>
+              <p class="worker-details">Assigned providers can read the dataset. Use public or approved data.</p>
+            </div>
+          </div>
           <fieldset>
             <legend>Learning rates</legend>
             <div class="rates">
@@ -49,7 +65,13 @@
         </form>
         <form id="new-render" aria-labelledby="render-title" hidden>
           <h2 id="render-title">Render a Blender animation</h2>
-          <div class="specs"><div><span>Bundled scene</span><strong>GPU turntable</strong></div><div><span>Output</span><strong>640 × 360 PNG frames</strong></div></div>
+          <div class="input-options">
+            <label>Scene <select id="scene-source"><option value="bundled">GPU turntable</option><option value="upload">Upload a Blender file</option></select></label>
+            <div id="custom-render" hidden>
+              <label>Blender scene <input id="scene-file" type="file" accept=".blend"></label>
+              <p class="worker-details">Pack assets, include a camera, and save as an uncompressed .blend up to 2 MiB. This service needs an opted-in Linux container worker. Assigned providers can read the scene.</p>
+            </div>
+          </div>
           <fieldset>
             <legend>Frame range</legend>
             <p class="worker-details" id="frame-help">Choose up to 24 consecutive frames from the 60-frame turntable.</p>
@@ -69,7 +91,7 @@
       </section>
     </div>
     <section class="history" aria-labelledby="history-title">
-      <h2 id="history-title">Job history</h2>
+      <h2 id="history-title">Job monitor</h2>
       <div id="jobs"><p class="empty">Queued jobs and results will appear here.</p></div>
     </section>
     <section class="history" aria-labelledby="security-title">

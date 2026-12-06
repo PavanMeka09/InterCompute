@@ -78,8 +78,17 @@ def build_scene(frame):
     return scene
 
 
-def render(frame, destination):
-    scene = build_scene(frame)
+def render(frame, destination, input_scene=None):
+    if input_scene:
+        bpy.ops.wm.open_mainfile(filepath=input_scene, load_ui=False, use_scripts=False)
+        scene = bpy.context.scene
+        if not scene.camera:
+            raise ValueError("The scene needs a camera")
+        scene.render.use_compositing = False
+        scene.render.use_sequencer = False
+        scene.frame_set(frame)
+    else:
+        scene = build_scene(frame)
     scene.render.engine = "CYCLES"
     preferences = bpy.context.preferences.addons["cycles"].preferences
     preferences.compute_device_type = "CUDA"
@@ -105,7 +114,8 @@ def render(frame, destination):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("frame", type=int, choices=range(1, 61))
+    parser.add_argument("frame", type=int, choices=range(1, 10001))
     parser.add_argument("output")
+    parser.add_argument("--scene")
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    render(args.frame, args.output)
+    render(args.frame, args.output, args.scene)

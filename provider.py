@@ -1,12 +1,11 @@
 """Interactive launcher for the Windows and Linux provider downloads."""
-import getpass
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
 
+import provider_dashboard
 import worker
 
 
@@ -36,32 +35,12 @@ def main():
                 raise SystemExit("Set INTERCOMPUTE_PYTHON and INTERCOMPUTE_DATASET for ML, or use --render-only.")
         return worker.main()
 
-    endpoint = input("Coordinator HTTPS URL: ").strip()
-    parsed = urlsplit(endpoint)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
-            or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
-        raise SystemExit("Enter the coordinator HTTPS address provided by your operator.")
-    token = getpass.getpass("Provider token: ").strip()
-    if not token:
-        raise SystemExit("A provider token is required.")
-    os.environ["INTERCOMPUTE_WORKER_TOKEN"] = token
-
     default_blender = shutil.which("blender")
     if not default_blender and os.name == "nt":
         installed = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Blender Foundation"
         candidates = sorted(installed.glob("Blender */blender.exe"), reverse=True)
         default_blender = str(candidates[0]) if candidates else None
-    blender = input("Blender executable path [auto-detect, or '-' to skip]: ").strip().strip('"')
-    blender = None if blender == "-" else blender or default_blender
-    args = ["--native", "--url", endpoint]
-    if blender:
-        args.extend(("--blender", blender))
-    if not (os.environ.get("INTERCOMPUTE_PYTHON") and os.environ.get("INTERCOMPUTE_DATASET")):
-        if not blender:
-            raise SystemExit("Install Blender, or configure the optional ML environment before starting.")
-        args.append("--render-only")
-    sys.argv[1:] = args
-    worker.main()
+    provider_dashboard.run(default_blender)
 
 
 if __name__ == "__main__":

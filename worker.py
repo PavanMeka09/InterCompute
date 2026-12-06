@@ -112,15 +112,25 @@ def execute(client, trial, image, blender):
     assignment = {key: trial[key] for key in ("id", "assignment")}
     name = f"intercompute-{uuid.uuid4().hex[:12]}"
     with tempfile.TemporaryDirectory() as directory:
-        return run_task(client, trial, assignment, name, image, blender, Path(directory))
+        folder = Path(directory)
+        if trial.get("custom"):
+            rendering = trial["kind"] == "blender"
+            if rendering and not image:
+                return "fail", dict(assignment, error="Uploaded Blender scenes require an isolated renderer")
+            source = folder / ("input.blend" if rendering else "input.csv")
+            data = client.post("input", assignment)
+            source.write_bytes(base64.b64decode(data["data"], validate=True))
+        return run_task(client, trial, assignment, name, image, blender, folder)
 
 
 def run_task(client, trial, assignment, name, image, blender, directory):
     rendering = trial.get("kind") == "blender"
-    destination = directory / "frame.png"
+    output_dir = directory / "render"
+    destination = output_dir / "frame.png"
     container_options = []
     container_user = "65534:65534"
     if rendering:
+        output_dir.mkdir()
         flags = [str(trial["frame"]), "/output/frame.png" if image else str(destination)]
         native = [
             blender, "--background", "--factory-startup", "--disable-autoexec",
@@ -128,7 +138,7 @@ def run_task(client, trial, assignment, name, image, blender, directory):
         ]
         if image:
             container_user = f"{os.getuid()}:{os.getgid()}"
-            container_options = ["--mount", f"type=bind,source={directory},target=/output"]
+            container_options = ["--mount", f"type=bind,source={output_dir},target=/output"]
     else:
         ckpt_file = directory / "checkpoint.pt"
         if trial.get("checkpoint_b64"):
@@ -141,6 +151,13 @@ def run_task(client, trial, assignment, name, image, blender, directory):
         if image:
             container_user = f"{os.getuid()}:{os.getgid()}"
             container_options = ["--mount", f"type=bind,source={directory},target=/checkpoints"]
+    if trial.get("custom"):
+        if rendering:
+            flags.extend(("--scene", "/input.blend"))
+            container_options.extend(("--mount", f"type=bind,source={directory / 'input.blend'},target=/input.blend,readonly"))
+        else:
+            flags.extend(("--dataset", "/checkpoints/input.csv" if image else str(directory / "input.csv"),
+                          "--model", trial["model"]))
     if image:
         command = [
             "docker", "run", "--rm", "--name", name, "--pull=never", "--gpus", "device=0",
@@ -193,13 +210,13 @@ def run_task(client, trial, assignment, name, image, blender, directory):
                     client.post("heartbeat", assignment)
                     last_heartbeat = time.monotonic()
             size = log.seek(0, os.SEEK_END)
-            log.seek(max(0, size - 8192))
+            log.seek(max(0, size - (128 * 1024 if trial.get("custom") and not rendering else 8192)))
             logs = log.read().decode(errors="replace").strip()
             if process.returncode != 0:
                 print(logs, file=sys.stderr, flush=True)
                 return "fail", dict(assignment, error="Worker process failed. See the worker log.")
             if rendering:
-                if not destination.is_file() or not 0 < destination.stat().st_size <= 512 * 1024:
+                if not destination.is_file() or not 0 < destination.stat().st_size <= 1024 * 1024:
                     return "fail", dict(assignment, error="Blender did not produce a frame within the size limit")
                 png = base64.b64encode(destination.read_bytes()).decode("ascii")
                 finish_payload = dict(assignment, png=png, seconds=time.monotonic() - started)
@@ -209,6 +226,8 @@ def run_task(client, trial, assignment, name, image, blender, directory):
             metrics = parse_training_metrics(logs)
             if metrics is not None:
                 finish_payload = dict(assignment, accuracy=metrics["accuracy"], seconds=metrics["seconds"])
+                if trial.get("custom"):
+                    finish_payload["model"] = metrics.get("model")
                 if client.uplink_mbps is not None:
                     finish_payload["uplink_mbps"] = client.uplink_mbps
                 return "finish", finish_payload
@@ -232,6 +251,8 @@ def main():
     parser.add_argument("--native", action="store_true", help="Run bundled workloads without container isolation")
     parser.add_argument("--blender", help="Path to Blender when using --native")
     parser.add_argument("--blender-image", help="Local Blender worker image in container mode")
+    parser.add_argument("--allow-scene-uploads", action="store_true", help="Accept uploaded scenes in a Linux Blender container")
+    parser.add_argument("--training-only", action="store_true", help="Offer only ML training")
     parser.add_argument("--render-only", action="store_true", help="Offer only the Blender service")
     args = parser.parse_args()
     token = os.environ.get("INTERCOMPUTE_WORKER_TOKEN")
@@ -239,6 +260,8 @@ def main():
         parser.error("Set INTERCOMPUTE_WORKER_TOKEN")
     if os.name == "nt" and not args.native:
         parser.error("Use --native on Windows, or run the container worker from Linux")
+    if args.allow_scene_uploads and not args.blender_image:
+        parser.error("--allow-scene-uploads requires --blender-image")
     if (args.blender and not args.native) or (args.blender_image and args.native):
         parser.error("Use --blender with --native or --blender-image in container mode")
     blender = shutil.which(args.blender or "blender") if args.native else None
@@ -246,11 +269,15 @@ def main():
         blender = str(Path(blender).resolve())
     if args.blender and blender is None:
         parser.error("Blender executable could not be found")
-    rendering = bool(blender or args.blender_image)
+    if args.training_only and (args.blender or args.blender_image or args.render_only):
+        parser.error("--training-only cannot be combined with Blender options")
+    rendering = not args.training_only and bool(blender or args.blender_image)
     if args.render_only and not rendering:
         parser.error("Provide --blender-image or a native Blender executable for --render-only")
     signal.signal(signal.SIGTERM, lambda *_: STOP.set())
     signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, lambda *_: STOP.set())
     try:
         gpu = subprocess.check_output(
             ["nvidia-smi", "--id=0", "--query-gpu=name", "--format=csv,noheader"],
@@ -269,12 +296,19 @@ def main():
     services = [] if args.render_only else ["training"]
     if rendering:
         services.append("blender")
+    if not args.render_only:
+        services.append("training-upload")
+    if args.allow_scene_uploads:
+        services.append("blender-upload")
     capabilities = {"gpu": gpu, "mode": "native" if args.native else "container", "services": services}
     client = Client(args.url, token)
-    print(f"Worker online · {gpu} · {capabilities['mode']} · {', '.join(services)}", flush=True)
+    connected = False
     while not STOP.is_set():
         try:
             trial = client.post("claim", client.attested_capabilities(capabilities))["trial"]
+            if not connected:
+                print(f"Worker online · {gpu} · {capabilities['mode']} · {', '.join(services)}", flush=True)
+                connected = True
             if trial is None:
                 STOP.wait(1)
                 continue
@@ -292,9 +326,15 @@ def main():
                         raise
                     time.sleep(1)
             print(f"Task {trial['id']} · {action}", flush=True)
+            if action == "finish":
+                detail = f"Result uploaded in {payload['seconds']:.2f} s"
+                if "accuracy" in payload:
+                    detail += f" · validation accuracy {payload['accuracy'] * 100:.2f}%"
+                print(detail, flush=True)
         except AssignmentLost:
             print("Assignment expired. Returning to the queue.", flush=True)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+            connected = False
             print(f"Coordinator unavailable: {error}", file=sys.stderr, flush=True)
             STOP.wait(2)
     try:

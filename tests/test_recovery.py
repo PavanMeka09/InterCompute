@@ -142,6 +142,54 @@ class RecoveryTest(unittest.TestCase):
             self.assertEqual(archive.read("frame-0012.png"), image)
         self.assertEqual(self.request("/api/state")["credits"]["spent"], 2)
 
+    def test_uploaded_scene_requires_container_and_matching_assignment(self):
+        fixture = base64.b64encode(b"BLENDER-v450Test").decode()
+        job = self.request("/api/jobs", {"kind": "blender", "first": 65, "last": 65,
+                                         "input": {"name": "test.blend", "data": fixture}})["id"]
+        base = {"gpu": "Test GPU", "mode": "native", "services": ["blender"]}
+        self.assertIsNone(self.request("/api/worker/claim", base, "token-a")["trial"])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.request("/api/worker/claim", dict(base, services=["blender-upload"]), "token-a")
+        with denied.exception:
+            self.assertEqual(denied.exception.code, 400)
+        claim = self.request("/api/worker/claim",
+                             dict(base, mode="container", services=["blender-upload"]), "token-b")["trial"]
+        self.assertEqual(claim["frame"], 65)
+        self.assertTrue(claim["custom"])
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.request("/api/worker/input", claim, "token-a")
+        with denied.exception:
+            self.assertEqual(denied.exception.code, 409)
+        self.assertEqual(self.request("/api/worker/input", claim, "token-b")["data"], fixture)
+        row = self.request("/api/state")["jobs"][0]
+        self.assertEqual(row["input_name"], "test.blend")
+        self.assertNotIn("input_data", row)
+        self.request(f"/api/cancel/{job}", {})
+        with server.read_only() as db:
+            self.assertIsNone(db.execute("SELECT input_data FROM jobs WHERE id=?", (job,)).fetchone()[0])
+
+    def test_csv_training_returns_an_owner_scoped_model(self):
+        csv = Path(server.ROOT / "web/sample-classification.csv").read_bytes()
+        job = {"rates": [0.01], "epochs": 1, "model": "linear",
+               "input": {"name": "sample.csv", "data": base64.b64encode(csv).decode()}}
+        self.request("/api/jobs", job)
+        caps = {"gpu": "Test GPU", "mode": "native", "services": ["training"]}
+        self.assertIsNone(self.request("/api/worker/claim", caps, "token-a")["trial"])
+        claim = self.request("/api/worker/claim", dict(caps, services=["training-upload"]), "token-a")["trial"]
+        self.assertEqual(claim["model"], "linear")
+        self.assertEqual(base64.b64decode(self.request("/api/worker/input", claim, "token-a")["data"]), csv)
+        model = {"architecture": "linear", "parameters": {"weight": [[0.4]]}}
+        data = dict(claim, accuracy=0.8, seconds=1, model=model)
+        for _ in range(2):
+            self.request("/api/worker/finish", data, "token-a")
+        endpoint = f"/api/models/{claim['id']}"
+        self.assertEqual(json.loads(self.request(endpoint)), model)
+        with self.assertRaises(urllib.error.HTTPError) as denied:
+            self.request(endpoint, account="other:other-password")
+        with denied.exception:
+            self.assertEqual(denied.exception.code, 404)
+        self.assertEqual(self.request("/api/state")["credits"]["spent"], 1)
+
     def test_cancel_completed_or_repeated_cancel_preserves_ledger(self):
         completed_job = self.request("/api/jobs", {"rates": [0.001], "epochs": 1})["id"]
         capabilities = {"gpu": "Test GPU", "mode": "container"}

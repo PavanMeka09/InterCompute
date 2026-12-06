@@ -11,6 +11,30 @@ let submitting = false;
 let previousJobs = "";
 let previousWorkers = "";
 let previousSecurity = "";
+const datasetSource = byId("dataset-source");
+const sceneSource = byId("scene-source");
+const datasetFile = byId("dataset-file");
+const sceneFile = byId("scene-file");
+const serviceLabels = {"training": "MNIST", "blender": "Blender", "training-upload": "Custom CSV", "blender-upload": "Scene uploads"};
+let providers = [];
+
+function inputError(field, limit, service) {
+  if (!field.files.length) return "Choose an input file.";
+  if (field.files[0].size > limit) return "The selected file exceeds the size limit.";
+  if (!providers.some((worker) => worker.online && worker.available && worker.services?.includes(service))) {
+    return "No compatible provider online. The job will wait in the queue.";
+  }
+  return "";
+}
+
+function encodeInput(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.addEventListener("load", () => resolve({name: file.name, data: reader.result.split(",", 2)[1]}));
+    reader.addEventListener("error", () => reject(new Error("Could not read the selected file.")));
+    reader.readAsDataURL(file);
+  });
+}
 
 async function api(path, options) {
   const response = await fetch(new URL(path, window.location.origin), options);
@@ -39,13 +63,22 @@ function element(tag, text, className) {
 function updateQuote() {
   const count = selectedRates().length;
   byId("quote").textContent = `${count} ${count === 1 ? "trial" : "trials"} · up to ${count} test credits`;
-  byId("submit").disabled = submitting || !count || available === null || count > available;
+  if (datasetSource.value === "csv") {
+    byId("quote").textContent += " · " + (inputError(datasetFile, 256 * 1024, "training-upload") || "CSV ready");
+  }
+  byId("submit").disabled = submitting || !count || available === null || count > available
+    || (datasetSource.value === "csv" && (!datasetFile.files.length || datasetFile.files[0].size > 256 * 1024));
+  firstFrame.max = lastFrame.max = sceneSource.value === "upload" ? 10000 : 60;
   const frames = lastFrame.valueAsNumber - firstFrame.valueAsNumber + 1;
   const valid = firstFrame.validity.valid && lastFrame.validity.valid && frames >= 1 && frames <= 24;
   byId("render-quote").textContent = valid
     ? `${frames} ${frames === 1 ? "frame" : "frames"} · up to ${frames} test credits`
     : "Choose an ascending range of up to 24 frames.";
-  byId("render-submit").disabled = submitting || !valid || available === null || frames > available;
+  if (sceneSource.value === "upload") {
+    byId("render-quote").textContent += " · " + (inputError(sceneFile, 2 * 1024 * 1024, "blender-upload") || ".blend ready");
+  }
+  byId("render-submit").disabled = submitting || !valid || available === null || frames > available
+    || (sceneSource.value === "upload" && (!sceneFile.files.length || sceneFile.files[0].size > 2 * 1024 * 1024));
 }
 
 function renderWorkers(workers) {
@@ -70,9 +103,9 @@ function renderWorkers(workers) {
       : "0% churn";
     const netStats = `${uplink} · ${churn}`;
     const services = Array.isArray(worker.services) ? worker.services : [];
-    const serviceNames = services.map((service) => service === "blender" ? "Blender" : "ML training").join(" · ");
+    const serviceNames = services.map((service) => serviceLabels[service] || service).join(" · ");
     device.append(element("div", serviceNames ? `${serviceNames} · ${netStats}` : netStats, "worker-details"));
-    const status = !worker.online ? "Offline" : worker.busy ? "Training" : worker.available ? "Idle" : "Paused";
+    const status = !worker.online ? "Offline" : worker.busy ? "Working" : worker.available ? "Idle" : "Paused";
     const details = element("div", "");
     details.append(element("div", status, worker.online && worker.available ? "status good" : "status"));
     details.append(element("div", `${worker.earned ?? 0} earned on your jobs`, "worker-details"));
@@ -86,11 +119,24 @@ function renderJob(job) {
   const card = element("article", "", "panel");
   const head = element("div", "", "job-head");
   const title = element("div", "");
-  title.append(element("h3", `${rendering ? "GPU turntable" : "MNIST sweep"} · ${job.id.slice(0, 7)}`));
+  const label = job.input_name
+    ? (rendering ? "Uploaded Blender scene" : job.model === "mlp" ? "CSV neural network" : "CSV linear classifier")
+    : rendering ? "GPU turntable" : "MNIST sweep";
+  title.append(element("h3", `${label} · ${job.id.slice(0, 7)}`));
+  if (job.input_name) title.append(element("p", job.input_name, "worker-details"));
   title.append(element("p", new Date(job.created * 1000).toLocaleString(), "job-meta"));
   const completed = job.trials.filter((trial) => trial.status === "complete").length;
   head.append(title, element("span", `${completed}/${job.trials.length} complete`, "job-meta"));
   card.append(head);
+  const progress = element("progress", "", "job-progress");
+  progress.max = job.trials.length;
+  progress.value = completed;
+  progress.setAttribute("aria-label", "Completed tasks");
+  card.append(progress);
+  const running = job.trials.filter((trial) => trial.status === "running").length;
+  const queued = job.trials.filter((trial) => trial.status === "queued").length;
+  const terminal = job.trials.length - completed - running - queued;
+  card.append(element("p", `${queued} queued · ${running} running · ${completed} complete${terminal ? ` · ${terminal} ended early` : ""}`, "job-stages"));
   const recovered = job.trials.filter((trial) => trial.recovery_seconds !== null);
   if (recovered.length) {
     const last = recovered.at(-1);
@@ -137,7 +183,7 @@ function renderJob(job) {
   const columns = ["Status", "Provider · GPU", "Attempts"];
   const labels = rendering
     ? ["Frame", ...columns, "Runtime"]
-    : ["Learning rate", ...columns, "Accuracy", "Runtime"];
+    : ["Learning rate", ...columns, "Accuracy", "Runtime", ...(job.input_name ? ["Model"] : [])];
   for (const label of labels) {
     const cell = element("th", label);
     cell.scope = "col";
@@ -162,8 +208,16 @@ function renderJob(job) {
     for (const [column, value] of values.entries()) {
       const cell = row.insertCell();
       cell.textContent = value;
-      if (column === 1 && trial.error) cell.title = trial.error;
+      if (column === 1 && trial.error) cell.append(element("small", trial.error, "task-error"));
       if (index === 0 && ranked && column === 4) cell.className = "good";
+    }
+    if (!rendering && job.input_name) {
+      const cell = row.insertCell();
+      if (trial.model_ready) {
+        const link = element("a", "Download JSON", "portal-link");
+        link.href = `/api/models/${trial.id}`;
+        cell.append(link);
+      } else cell.textContent = "—";
     }
   }
   wrapper.append(table);
@@ -221,7 +275,8 @@ async function refresh() {
       ledgerEl.textContent = data.ledgerBalanced ? "Balanced" : "Mismatch";
       ledgerEl.className = data.ledgerBalanced ? "good" : "warn";
     }
-    const workersState = JSON.stringify(workersList);
+    providers = workersList;
+    const workersState = JSON.stringify(workersList.map(({seen, ...worker}) => worker));
     if (workersState !== previousWorkers) {
       renderWorkers(workersList);
       previousWorkers = workersState;
@@ -233,6 +288,12 @@ async function refresh() {
       previousSecurity = securityState;
     }
     const jobsList = Array.isArray(data.jobs) ? data.jobs : [];
+    const tasks = jobsList.flatMap((job) => job.trials);
+    for (const state of ["queued", "running", "complete"]) {
+      byId(`task-${state}`).textContent = tasks.filter((task) => task.status === state).length;
+    }
+    byId("task-retried").textContent = tasks.filter((task) => task.attempts > 1).length;
+    byId("last-sync").textContent = `Live · Last update ${new Date().toLocaleTimeString()}`;
     const jobsState = JSON.stringify(jobsList);
     if (jobsState !== previousJobs) {
       const jobs = byId("jobs");
@@ -242,6 +303,7 @@ async function refresh() {
     }
     status.hidden = true;
   } catch (error) {
+    byId("last-sync").textContent = "Live updates unavailable";
     status.textContent = error.status === 401 || error.status === 429
       ? error.message
       : `Could not refresh the lab. ${error.message}`;
@@ -257,11 +319,12 @@ function selectService(rendering) {
   byId("select-blender").setAttribute("aria-pressed", String(rendering));
 }
 
-async function submitJob(payload, message, success) {
+async function submitJob(payload, message, success, file) {
   if (submitting) return;
   submitting = true;
   updateQuote();
   try {
+    if (file) payload.input = await encodeInput(file);
     await api("/api/jobs", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload),
@@ -279,18 +342,26 @@ async function submitJob(payload, message, success) {
 
 byId("select-training").addEventListener("click", () => selectService(false));
 byId("select-blender").addEventListener("click", () => selectService(true));
-form.addEventListener("change", updateQuote);
-renderForm.addEventListener("input", updateQuote);
+function updateInputs() {
+  byId("custom-training").hidden = datasetSource.value !== "csv";
+  byId("custom-render").hidden = sceneSource.value !== "upload";
+  updateQuote();
+}
+form.addEventListener("change", updateInputs);
+renderForm.addEventListener("input", updateInputs);
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  submitJob({rates: selectedRates(), epochs: Number(byId("epochs").value)},
-    byId("form-message"), "Experiment queued.");
+  if (byId("submit").disabled) return;
+  const custom = datasetSource.value === "csv";
+  submitJob({rates: selectedRates(), epochs: Number(byId("epochs").value),
+    ...(custom ? {model: byId("custom-model").value} : {})},
+    byId("form-message"), "Training job queued.", custom ? datasetFile.files[0] : null);
 });
 renderForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (byId("render-submit").disabled) return;
   submitJob({kind: "blender", first: firstFrame.valueAsNumber, last: lastFrame.valueAsNumber},
-    byId("render-message"), "Render queued.");
+    byId("render-message"), "Render queued.", sceneSource.value === "upload" ? sceneFile.files[0] : null);
 });
 
 async function poll() {
@@ -298,5 +369,5 @@ async function poll() {
   setTimeout(poll, 2000);
 }
 
-updateQuote();
+updateInputs();
 poll();

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>InterCompute Provider</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<main>
+  <header><div><h1>Provider dashboard</h1><p>Share this laptop’s NVIDIA GPU with InterCompute.</p></div><strong id="status" class="status">Connecting to local app</strong></header>
+  <section class="metrics" aria-label="GPU telemetry">
+    <article><span>GPU</span><strong id="gpu">—</strong></article>
+    <article><span>Utilization</span><strong id="usage">—</strong></article>
+    <article><span>Memory</span><strong id="memory">—</strong></article>
+    <article><span>Temperature</span><strong id="temp">—</strong></article>
+  </section>
+  <div class="columns">
+    <section class="panel"><h2>Connect a worker</h2>
+      <form id="setup">
+        <label>Coordinator URL<input type="url" id="url" placeholder="http://192.168.1.50:8000" required></label>
+        <label>Provider token<input id="token" type="password" autocomplete="off" required></label>
+        <label>Services<select id="mode">
+          <option value="native-render">Bundled Blender rendering</option>
+          <option value="native-ml">ML training and CSV classifiers</option>
+          <option value="native-both">Bundled Blender and ML training</option>
+          <option value="container-render" id="container-mode" hidden>Blender with scene uploads · Linux Docker</option>
+        </select></label>
+        <label id="blender-row">Blender executable<input id="blender" type="text" placeholder="Auto-detect Blender"></label>
+        <p id="requirements"></p>
+        <div class="actions"><button id="start">Start worker</button><button id="stop" type="button" disabled>Stop worker</button></div>
+        <p id="feedback" role="status"></p>
+      </form>
+    </section>
+    <section class="panel"><h2>Current work</h2><p id="task">No assignment</p><p id="completed">0 results uploaded this session</p>
+      <h2>Worker activity</h2><ol id="activity" aria-label="Worker activity"></ol>
+    </section>
+  </div>
+</main>
+</body></html>

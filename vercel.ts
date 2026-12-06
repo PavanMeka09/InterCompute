@@ -13,6 +13,7 @@ export const config = {
       { source: "/api/state", destination: `${origin}/api/state` },
       { source: "/api/jobs", destination: `${origin}/api/jobs` },
       { source: "/api/cancel/:id", destination: `${origin}/api/cancel/:id` },
+      { source: "/api/models/:id", destination: `${origin}/api/models/:id` },
       { source: "/api/frames/:id", destination: `${origin}/api/frames/:id` },
       { source: "/api/renders/:id", destination: `${origin}/api/renders/:id` },
     ] : [{ source: "/dashboard", destination: "/offline.html" }]),

@@ -4,6 +4,8 @@ on:
     branches: [main, hosted-provider]
     paths:
       - 'provider.py'
+      - 'provider_dashboard.py'
+      - 'provider_web/**'
       - 'worker.py'
       - 'security.py'
       - 'train.py'
@@ -32,7 +34,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install "pyinstaller==6.16.0"
-      - run: python -m PyInstaller --onefile --name "${{ matrix.name }}" --add-data "train.py:." --add-data "render_blender.py:." provider.py
+      - run: python -m PyInstaller --onefile --name "${{ matrix.name }}" --add-data "train.py:." --add-data "render_blender.py:." --add-data "provider_web:provider_web" provider.py
       - run: ./dist/${{ matrix.name }}${{ matrix.suffix }} --help
       - uses: actions/upload-artifact@v4
         with:

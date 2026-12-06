@@ -18,15 +18,19 @@ from urllib.parse import urlsplit
 import db as store
 import scheduler
 import security
+from train import read_tabular
 
 ROOT = Path(__file__).resolve().parent
 DB = Path(os.environ.get("INTERCOMPUTE_DB", "data/intercompute.sqlite"))
 LEASE_SECONDS = store.LEASE_SECONDS
 STARTING_CREDITS = store.STARTING_CREDITS
 LEARNING_RATES = (0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03)
-SERVICES = ("training", "blender")
+SERVICES = ("training", "blender", "training-upload", "blender-upload")
+MAX_SCENE_SIZE = 2 * 1024 * 1024
+MAX_CSV_SIZE = 256 * 1024
+MAX_MODEL_SIZE = 64 * 1024
 MAX_RENDER_FRAMES = 24
-MAX_PNG_SIZE = 512 * 1024
+MAX_PNG_SIZE = 1024 * 1024
 MAX_CHECKPOINT_SIZE = 12 * 1024 * 1024
 SCHEMA = store.SCHEMA
 
@@ -53,10 +57,11 @@ def balances(db, owner):
 
 def snapshot(db, now, owner, audit_renter="student"):
     jobs = [dict(row) for row in db.execute(
-        "SELECT * FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))]
+        "SELECT id,created,deadline,kind,owner,input_name,model FROM jobs WHERE owner=? ORDER BY created DESC", (owner,))]
     trials = db.execute("""
         SELECT trials.id,job,rate,epochs,status,worker,attempts,accuracy,seconds,gpu,error,frame,
-            recovery_seconds,checkpoint_epoch,resumed_from_epoch
+            recovery_seconds,checkpoint_epoch,resumed_from_epoch,
+            EXISTS (SELECT 1 FROM trained_models WHERE trial=trials.id) AS model_ready
         FROM trials JOIN jobs ON jobs.id=trials.job WHERE owner=? ORDER BY trials.id
     """, (owner,))
     by_job = {job["id"]: [] for job in jobs}
@@ -178,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise ValueError()
             return data
-        except (ValueError, UnicodeError):
+        except (ValueError, UnicodeError, RecursionError):
             raise ApiError(400, "Expected a JSON object within the request size limit") from None
 
     def do_GET(self):
@@ -211,12 +216,15 @@ class Handler(BaseHTTPRequestHandler):
                 owner = self.renter()
                 assets = {
                     "/": ("index.html", "text/html; charset=utf-8"),
+                    "/sample-classification.csv": ("sample-classification.csv", "text/csv; charset=utf-8"),
                     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                     "/style.css": ("style.css", "text/css; charset=utf-8"),
                 }
                 if self.command == "GET" and path in assets:
                     name, mime = assets[path]
                     return self.respond(200, (ROOT / "web" / name).read_bytes(), mime)
+                if self.command == "GET" and path.startswith("/api/models/"):
+                    return self.model_download(path.removeprefix("/api/models/"), owner)
                 if self.command == "GET" and path.startswith("/api/frames/"):
                     return self.frame_download(path.removeprefix("/api/frames/"), owner)
                 if self.command == "GET" and path.startswith("/api/renders/"):
@@ -239,7 +247,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.command == "POST" and path == "/api/jobs":
                     if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
-                    result = self.create_job(self.body(), owner)
+                    result = self.create_job(self.body(4 * ((MAX_SCENE_SIZE + 2) // 3) + 8192), owner)
                 elif self.command == "POST" and path.startswith("/api/cancel/"):
                     if self.headers.get_content_type() != "application/json":
                         raise ApiError(415, "Use application/json")
@@ -254,13 +262,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def create_job(self, data, owner):
         kind = data.get("kind", "training")
+        custom = data.get("input")
+        name, raw, model = None, None, None
+        if kind in ("blender", "training") and custom is not None:
+            name, raw, model = validate_upload(kind, custom, data.get("model"))
         rates = data.get("rates")
         epochs = data.get("epochs")
         if kind == "blender":
             first, last = data.get("first"), data.get("last")
-            if (type(first) is not int or type(last) is not int or not 1 <= first <= last <= 60
+            if (type(first) is not int or type(last) is not int or not 1 <= first <= last <= (10000 if name else 60)
                     or last - first + 1 > MAX_RENDER_FRAMES):
-                raise ApiError(400, "Choose up to 24 consecutive frames between 1 and 60")
+                raise ApiError(400, "Choose up to 24 consecutive frames within the supported range")
             tasks = [(0, 0, frame) for frame in range(first, last + 1)]
         elif kind != "training":
             raise ApiError(400, "Unknown GPU service")
@@ -278,7 +290,10 @@ class Handler(BaseHTTPRequestHandler):
             if balances(db, owner)["available"] < len(tasks):
                 raise ApiError(409, "Insufficient available credits")
             job = uuid.uuid4().hex[:12]
-            db.execute("INSERT INTO jobs(id,created,deadline,kind,owner) VALUES (?,?,?,?,?)", (job, now, now + 1800, kind, owner))
+            db.execute("""
+                INSERT INTO jobs(id,created,deadline,kind,owner,input_name,input_data,model)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (job, now, now + 1800, kind, owner, name, raw, model))
             db.executemany("INSERT INTO trials(job,rate,epochs,frame) VALUES (?,?,?,?)",
                            [(job, *task) for task in tasks])
         return {"id": job}
@@ -295,7 +310,21 @@ class Handler(BaseHTTPRequestHandler):
                 UPDATE trials SET status='cancelled', assignment=NULL, lease=NULL
                 WHERE job=? AND status IN ('queued','running')
             """, (job_id,))
+            store.discard_finished_uploads(db)
         return {"ok": True}
+
+    def model_download(self, trial_id, owner):
+        parsed_id = security.validate_positive_int(trial_id)
+        with read_only() as db:
+            row = db.execute("""
+                SELECT data FROM trained_models JOIN trials ON trials.id=trained_models.trial
+                JOIN jobs ON jobs.id=trials.job WHERE trial=? AND owner=?
+            """, (parsed_id, owner)).fetchone()
+        if row is None:
+            raise ApiError(404, "Model is not ready")
+        self.respond(200, row["data"], "application/octet-stream", {
+            "Content-Disposition": f'attachment; filename="intercompute-model-{parsed_id}.json"',
+        })
 
     def frame_download(self, trial_id, owner):
         parsed_id = security.validate_positive_int(trial_id)
@@ -342,6 +371,7 @@ class Handler(BaseHTTPRequestHandler):
                 if (not isinstance(gpu, str) or not 1 <= len(gpu) <= 120 or mode not in ("container", "native")
                         or not isinstance(services, list) or not 1 <= len(services) <= len(SERVICES)
                         or any(service not in SERVICES for service in services)
+                        or (mode != "container" and "blender-upload" in services)
                         or type(uplink_mbps) not in (int, float) or not 0.1 <= uplink_mbps <= 10000):
                     raise ApiError(400, "Invalid worker capabilities")
                 attestation = data.get("attestation")
@@ -397,11 +427,15 @@ class Handler(BaseHTTPRequestHandler):
                     "frame": trial["frame"], "kind": trial["kind"],
                     "assignment": token, "placement_cost": score,
                 }
-                if resumed_epoch > 0 and trial["checkpoint_data"]:
-                    payload["checkpoint_epoch"] = resumed_epoch
-                    payload["checkpoint_b64"] = base64.b64encode(trial["checkpoint_data"]).decode("ascii")
+                if trial["input_name"] is not None:
+                    payload.update(custom=True, model=trial["model"])
+                if resumed_epoch > 0:
+                    checkpoint = db.execute("SELECT checkpoint_data FROM trials WHERE id=?", (trial["id"],)).fetchone()[0]
+                    if checkpoint:
+                        payload["checkpoint_epoch"] = resumed_epoch
+                        payload["checkpoint_b64"] = base64.b64encode(checkpoint).decode("ascii")
                 return {"trial": payload}
-            if action not in ("heartbeat", "finish", "fail", "release", "checkpoint"):
+            if action not in ("heartbeat", "finish", "fail", "release", "checkpoint", "input"):
                 raise ApiError(404, "Unknown worker action")
             trial_id, token = data.get("id"), data.get("assignment")
             if type(trial_id) is not int or not isinstance(token, str):
@@ -413,6 +447,12 @@ class Handler(BaseHTTPRequestHandler):
             if trial is None or trial["status"] != "running":
                 raise ApiError(409, "Assignment expired or was reassigned")
             db.execute("UPDATE workers SET seen=? WHERE id=?", (now, worker))
+            if action == "input":
+                raw = db.execute("SELECT input_data FROM jobs WHERE id=?", (trial["job"],)).fetchone()[0]
+                if raw is None:
+                    raise ApiError(404, "Job has no upload")
+                db.execute("UPDATE trials SET lease=? WHERE id=?", (now + LEASE_SECONDS, trial_id))
+                return {"data": base64.b64encode(raw).decode("ascii")}
             if action == "heartbeat":
                 db.execute("UPDATE trials SET lease=? WHERE id=?", (now + LEASE_SECONDS, trial_id))
             elif action == "checkpoint":
@@ -438,6 +478,19 @@ class Handler(BaseHTTPRequestHandler):
                     accuracy = None
                 elif type(accuracy) not in (int, float) or not 0 <= accuracy <= 1:
                     raise ApiError(400, "Invalid training accuracy")
+                if trial["frame"] is None:
+                    model = db.execute("SELECT model FROM jobs WHERE id=?", (trial["job"],)).fetchone()[0]
+                    if model:
+                        artifact = data.get("model")
+                        if not isinstance(artifact, dict) or artifact.get("architecture") != model:
+                            raise ApiError(400, "Missing classifier result")
+                        try:
+                            encoded = json.dumps(artifact, allow_nan=False).encode()
+                        except (ValueError, TypeError, RecursionError):
+                            raise ApiError(400, "Invalid classifier result") from None
+                        if len(encoded) > MAX_MODEL_SIZE:
+                            raise ApiError(400, "Classifier result exceeds the size limit")
+                        db.execute("INSERT INTO trained_models VALUES (?,?)", (trial_id, encoded))
                 uplink = data.get("uplink_mbps")
                 if type(uplink) in (int, float) and 0.1 <= uplink <= 10000:
                     db.execute("UPDATE workers SET uplink_mbps=? WHERE id=?", (float(uplink), worker))
@@ -451,7 +504,32 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("""
                     UPDATE trials SET status=?, error=?, assignment=NULL, lease=NULL WHERE id=?
                 """, (status, error, trial_id))
+            if action in ("finish", "fail", "release"):
+                store.discard_finished_uploads(db)
             return {"ok": True}
+
+
+def validate_upload(kind, data, model):
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+        raise ApiError(400, "Choose an input file")
+    name = data["name"]
+    if not 1 <= len(name) <= 120 or any(c in "/\\" or not c.isprintable() for c in name):
+        raise ApiError(400, "Invalid input file name")
+    try:
+        raw = base64.b64decode(data.get("data"), validate=True)
+    except (TypeError, ValueError, binascii.Error):
+        raise ApiError(400, "Invalid file encoding") from None
+    if kind == "blender":
+        if not name.lower().endswith(".blend") or not raw.startswith(b"BLENDER") or len(raw) > MAX_SCENE_SIZE:
+            raise ApiError(400, "Choose an uncompressed .blend file up to 2 MiB")
+        return name, raw, None
+    if model not in ("linear", "mlp") or not name.lower().endswith(".csv") or len(raw) > MAX_CSV_SIZE:
+        raise ApiError(400, "Choose a classifier and a CSV file up to 256 KiB")
+    try:
+        read_tabular(raw)
+    except ValueError as error:
+        raise ApiError(400, str(error)) from None
+    return name, raw, model
 
 
 def decode_frame(encoded):
@@ -477,7 +555,7 @@ def decode_frame(encoded):
             offset = end
         raise ValueError()
     except (TypeError, ValueError, binascii.Error):
-        raise ApiError(400, "Expected a PNG frame up to 512 KB") from None
+        raise ApiError(400, "Expected a PNG frame up to 1 MiB") from None
 
 
 def main():
